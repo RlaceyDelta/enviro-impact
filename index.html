@@ -367,11 +367,6 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
     <div class="hero-badge">✦ Gmail Contact Intelligence</div>
     <h1 class="hero-title">Your inbox knows<br>your best <em>contacts.</em></h1>
     <p class="hero-sub">GCRM scores and ranks every contact in your Gmail by the topics that matter — automatically, in the background, while you work.</p>
-    <div class="impact-counter">
-      <div class="impact-num"><div class="impact-val" id="impactUsers">0</div><div class="impact-lbl">Users</div></div>
-      <div class="impact-num"><div class="impact-val" id="impactCleanups">0</div><div class="impact-lbl">Cleanups</div></div>
-      <div class="impact-num"><div class="impact-val" id="impactContacts">0</div><div class="impact-lbl">Contacts Scored</div></div>
-    </div>
     <div style="display:flex;flex-direction:column;align-items:center;gap:10px">
       <button class="btn-google" onclick="signIn()">
         <svg viewBox="0 0 24 24"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>
@@ -600,10 +595,6 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
           <div><div class="toggle-label">Sync to Google Contacts</div><div class="toggle-sub">Classified contacts (except Exclude) become real Google Contacts</div></div>
           <label class="toggle"><input type="checkbox" id="toggleGContacts"><div class="toggle-slider"></div></label>
         </div>
-        <div class="toggle-row">
-          <div><div class="toggle-label">Background learning</div><div class="toggle-sub">Automatically scan inbox when app opens</div></div>
-          <label class="toggle"><input type="checkbox" id="toggleBg" checked><div class="toggle-slider"></div></label>
-        </div>
       </div>
     </div>
     <div class="mo-footer">
@@ -747,11 +738,11 @@ var gcontactsOn = false;
 var lastSync  = '';
 
 var AVATAR_COLORS = ['#155c2c','#1e40af','#9a3412','#5b21b6','#075985','#92400e','#3730a3','#166534'];
-var SPAM_PREFIXES = ['noreply','no-reply','donotreply','mailer-daemon','postmaster',
-                     'newsletter','unsubscribe','bounce','notification','marketing',
-                     'alerts@','support@','info@','help@','hello@','contact@','team@',
-                     'reply@','auto@','automated','billing@','invoice@','receipts@',
-                     'orders@','feedback@','survey@','news@','announce','digest@'];
+// Senders that are automated. Matched against the part before the @ only.
+var SPAM_ANYWHERE = ['noreply','no-reply','donotreply','mailer-daemon','postmaster','unsubscribe'];
+var SPAM_STARTS   = ['newsletter','bounce','notification','marketing','automated','announce'];
+var SPAM_EXACT    = ['alerts','support','reply','auto','billing','invoice','receipts',
+                     'orders','feedback','survey','news','digest'];
 var SPAM_DOMAINS  = ['crm.wix.com','sendgrid','mailchimp','constantcontact','hubspot',
                      'amazonses','mailgun','postmark','sparkpost','mandrillapp','nifty.com'];
 var SPAM_PATTERNS = [/^\d{6,}@/,/^[a-f0-9]{8}-[a-f0-9]{4}/,/\.edu\.(tw|in|cn|br)$/i];
@@ -824,7 +815,7 @@ function showApp(name, photoURL) {
   var av = document.getElementById('uAvatar');
   if (photoURL) { av.innerHTML = '<img src="'+esc(safeUrl(photoURL))+'" alt="">'; }
   else { av.textContent = name.charAt(0).toUpperCase(); }
-  renderKeywords(); populateCatFilter(); loadSettings(); animateImpactCounters();
+  renderKeywords(); populateCatFilter(); loadSettings();
 }
 
 function showLanding() {
@@ -1449,14 +1440,17 @@ function onSearch() {
 
 async function doGmailSearch(q) {
   // Typing must never open a Google window.
-  if (isDemo || !hasGmailToken()) return;
+  if (isDemo) return;
+  if (!hasGmailToken()) { showSearchNote('Showing saved contacts only. Click ⟳ Sync Gmail to search Gmail too.'); return; }
+  var stillCurrent = function() { return (document.getElementById('mainSearch').value || '').trim() === q; };
   // Bail if user already changed the search box
   if ((document.getElementById('mainSearch').value || '').trim() !== q) return;
   try {
     var url  = 'https://gmail.googleapis.com/gmail/v1/users/me/threads?maxResults=50&q=' + encodeURIComponent(q);
     var res  = await gFetch(url);
-    if (!res.ok) return;
+    if (!res.ok) throw new Error('Gmail search error ' + res.status);
     var data = await res.json();
+    if (!stillCurrent()) return;
     var threads = data.threads || [];
     if (!threads.length) { hideGmailFound(); return; }
 
@@ -1466,20 +1460,27 @@ async function doGmailSearch(q) {
     var gmailHits  = {};  // email → hit count (for existing contacts)
     var newFound   = {};  // email → contact stub (for contacts not in CRM)
 
-    for (var t of threads.slice(0, 25)) {
-      var tr = await gFetch(
-        'https://gmail.googleapis.com/gmail/v1/users/me/threads/' + t.id
-        + '?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date'
-      );
-      if (!tr.ok) continue;
-      var td   = await tr.json();
+    // Read the top matches five at a time rather than one by one.
+    var top = threads.slice(0, 25), details = [];
+    for (var i = 0; i < top.length; i += 5) {
+      details = details.concat(await Promise.all(top.slice(i, i + 5).map(async function(t) {
+        var tr = await gFetch(
+          'https://gmail.googleapis.com/gmail/v1/users/me/threads/' + t.id
+          + '?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date'
+        );
+        return tr.ok ? tr.json() : null;
+      })));
+      if (!stillCurrent()) return;
+    }
+
+    details.filter(Boolean).forEach(function(td) {
       var subj = getHdr(td.messages && td.messages[0], 'Subject') || '';
       var date = getHdr(td.messages && td.messages[0], 'Date')    || '';
 
       (td.messages || []).forEach(function(msg) {
         var from = getHdr(msg, 'From') || '';
         var to   = getHdr(msg, 'To')   || '';
-        var all  = from + ',' + to;
+        var all  = from + ',' + to + ',' + (getHdr(msg, 'Cc') || '');
         var ems  = all.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g) || [];
         ems.forEach(function(em) {
           em = em.toLowerCase();
@@ -1503,7 +1504,7 @@ async function doGmailSearch(q) {
           }
         });
       });
-    }
+    });
 
     // ── Boost existing contacts that appeared in Gmail results ──────
     var filteredSet = {};
@@ -1514,7 +1515,7 @@ async function doGmailSearch(q) {
       if (!gmailHits[c.email]) return;
       var boost = gmailHits[c.email] * 4;
       c._searchScore = (c._searchScore || 0) + boost;
-      if (!filteredSet[c.email]) {
+      if (!filteredSet[c.email] && passesFilters(c)) {
         // Contact wasn't in filtered results (Argentina only in email body)
         // Add them now with their Gmail-derived score
         filtered.push(c);
@@ -1525,7 +1526,7 @@ async function doGmailSearch(q) {
 
     if (changed) {
       // Re-sort filtered list by search score
-      filtered.sort(function(a,b) { return (b._searchScore||0) - (a._searchScore||0); });
+      filtered.sort(bySearch);
       document.getElementById('resCount').textContent = filtered.length + ' contacts';
       renderContacts();
     }
@@ -1536,7 +1537,8 @@ async function doGmailSearch(q) {
     else hideGmailFound();
 
   } catch(e) {
-    hideGmailFound();
+    console.error('Gmail search error:', e);
+    if (stillCurrent()) showSearchNote('⚠ Gmail search failed. Showing saved contacts only.');
   }
 }
 
@@ -1559,6 +1561,13 @@ function showGmailFound(arr, q) {
   }).join('');
   box.style.display = 'block';
   window._gmailFoundArr = arr;
+}
+
+function showSearchNote(text) {
+  document.getElementById('gmailFoundHdr').textContent = text;
+  document.getElementById('gmailFoundGrid').innerHTML = '';
+  document.getElementById('gmailFound').style.display = 'block';
+  window._gmailFoundArr = [];
 }
 
 function hideGmailFound() {
@@ -1711,24 +1720,37 @@ function syncToGoogleContacts(list) {
 
 function renderAll() { filterLocal(); updateStats(); }
 
+// Category, show and date filters (not the search text).
+function passesFilters(c) {
+  var cat  = (c.classification || '').trim();
+  var catF = document.getElementById('filterCat').value;
+  var showF = document.getElementById('filterShow').value;
+  var from = document.getElementById('dateFrom').value || '';
+  var to   = document.getElementById('dateTo').value   || '';
+  var lc   = c['last contact'] || '';
+  if (showF === 'visible'  && cat === 'Exclude') return false;
+  if (showF === 'excluded' && cat !== 'Exclude') return false;
+  if (catF && cat !== catF) return false;
+  if (from && lc && lc < from) return false;
+  if (to && lc && lc > to) return false;
+  return true;
+}
+
+// Search order: how well it matches, then the keyword score.
+function bySearch(a, b) {
+  return (b._searchScore||0) - (a._searchScore||0)
+    || parseInt(b['keyword score']||0) - parseInt(a['keyword score']||0);
+}
+
 function filterLocal() {
   var q        = (document.getElementById('mainSearch').value || '').toLowerCase().trim();
   var catF     = document.getElementById('filterCat').value;
-  var showF    = document.getElementById('filterShow').value;
-  var dateFrom = document.getElementById('dateFrom').value || '';
-  var dateTo   = document.getElementById('dateTo').value   || '';
 
   filtered = allContacts.filter(function(c) {
-    var cat  = (c.classification || '').trim();
-    var isX  = cat === 'Exclude';
-    if (showF === 'visible'  && isX)  return false;
-    if (showF === 'excluded' && !isX) return false;
-    if (catF  && cat !== catF)        return false;
+    var cat = (c.classification || '').trim();
+    if (!passesFilters(c)) return false;
     // Hide ghost contacts (0 emails, no classification) unless searching
     if (!q && !catF && parseInt(c['email count']||0) === 0 && !cat) return false;
-    var lc = c['last contact'] || '';
-    if (dateFrom && lc && lc < dateFrom) return false;
-    if (dateTo   && lc && lc > dateTo)   return false;
     if (q) {
       var hay = [c.name, c.email, c.company||'', c.notes||'', c['last subject']||'',
                  (c.email.split('@')[1]||'').replace(/\..+/,'')].join(' ').toLowerCase();
@@ -1761,7 +1783,7 @@ function doSort(skipUI) {
   var activeBtn = document.getElementById('sb-' + effectiveMode);
   if (activeBtn) activeBtn.classList.add('active');
   filtered.sort(function(a, b) {
-    if (effectiveMode === 'search')  return (b._searchScore||0) - (a._searchScore||0);
+    if (effectiveMode === 'search')  return bySearch(a, b);
     if (effectiveMode === 'score')   return parseInt(b['keyword score']||0) - parseInt(a['keyword score']||0);
     if (effectiveMode === 'recent')  return (b['last contact']||'') > (a['last contact']||'') ? 1 : -1;
     if (effectiveMode === 'emails')  return parseInt(b['email count']||0)   - parseInt(a['email count']||0);
@@ -2057,7 +2079,7 @@ async function generateReconnect() {
     + '=== EMAIL HISTORY ===\n' + emailHistory + '\n\n'
     + '=== SIGNATURE TO APPEND ===\n' + (sig || '[Signature not set — add in Settings]') + '\n\n'
     + '=== TASK ===\n'
-    + 'Write exactly 3 reconnect email options. Each should be 3-5 sentences and reference specific details from the email history above. Append the full signature to each. Do NOT use generic placeholder phrases like "[specific topic]". Be specific and natural.\n\n'
+    + 'Write exactly 3 reconnect email options. Each should be 3-5 sentences and use only facts that appear in the email history above. Never invent meetings, projects or past dealings; if the history says little, keep the message general. The signature is a sign-off, not part of the history. Append the full signature to each. Do NOT use generic placeholder phrases like "[specific topic]". Be specific and natural.\n\n'
     + 'Return ONLY a valid JSON array with no markdown:\n'
     + '[{"label":"Formal","subject":"...","body":"..."},{"label":"Friendly","subject":"...","body":"..."},{"label":"Brief","subject":"...","body":"..."}]';
 
@@ -2075,13 +2097,14 @@ async function generateReconnect() {
     var fn = (c.name || '').split(' ')[0] || 'there';
     var fallbacks = [
       { label:'Formal',   subject:'Following up — ' + keywords[0],
-        body: 'Dear ' + c.name + ',\n\nI hope this message finds you well. I was recently reflecting on our work together on "' + (c['last subject']||keywords[0]) + '" and wanted to reconnect.\n\nWould you be available for a brief call in the coming weeks?\n\n' + sig },
+        body: 'Dear ' + c.name + ',\n\nI hope this message finds you well. I was recently reflecting about "' + (c['last subject']||keywords[0]||'our last exchange') + '" and wanted to reconnect.\n\nWould you be available for a brief call in the coming weeks?\n\n' + sig },
       { label:'Friendly', subject:'Hey ' + fn + ' — checking in',
         body: 'Hi ' + fn + ',\n\nIt\'s been a while! I was thinking about our last conversation regarding "' + (c['last subject']||keywords[0]) + '" and wanted to see how things are going on your end.\n\nWould love to catch up — are you free for a quick call?\n\n' + sig },
       { label:'Brief',    subject:'Quick hello',
         body: 'Hi ' + fn + ',\n\nHope you\'re well. Wanted to touch base on the ' + keywords[0] + ' front — anything we can help with?\n\n' + sig }
     ];
     renderReconnect(fallbacks);
+    showToast('⚠ AI unavailable — these are standard templates. Check them before sending.');
   }
 }
 
@@ -2267,11 +2290,15 @@ async function importSignatureFromGmail() {
     var msgs=(listData.messages||[]);
     if(!msgs.length){ showToast('No sent emails found'); return; }
     var sigBody = '';
+    var decode = function(data){
+      var bytes = atob(data.replace(/-/g,'+').replace(/_/g,'/'));
+      return new TextDecoder('utf-8').decode(Uint8Array.from(bytes, function(ch){ return ch.charCodeAt(0); }));
+    };
     var extractText = function(parts){
       if(!parts) return;
       parts.forEach(function(p){
         if(p.mimeType==='text/plain'&&p.body&&p.body.data){
-          sigBody=atob(p.body.data.replace(/-/g,'+').replace(/_/g,'/'));
+          sigBody=decode(p.body.data);
         }
         if(p.parts) extractText(p.parts);
       });
@@ -2282,7 +2309,7 @@ async function importSignatureFromGmail() {
       var md=await mr.json();
       sigBody='';
       if(md.payload&&md.payload.body&&md.payload.body.data){
-        sigBody=atob(md.payload.body.data.replace(/-/g,'+').replace(/_/g,'/'));
+        sigBody=decode(md.payload.body.data);
       } else { extractText(md.payload&&md.payload.parts); }
       var body=sigBody;
       if(!body) continue;
@@ -2318,12 +2345,18 @@ async function importSignatureFromGmail() {
 // SECTION 13: EXPORT
 // ════════════════════════════════════════════════════════════════════
 
+// Quote a CSV value; a leading = + - @ would otherwise run as a formula.
+function csvCell(v) {
+  var s = String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g,'""') + '"';
+}
 function openExport() {
   var h=['Name','Email','Company','Keyword Score','Email Count','First Contact','Last Contact','Category','Notes','LinkedIn'];
   var rows=filtered.map(function(c){
     return [c.name,c.email,c.company||'',c['keyword score']||0,c['email count']||0,
             c['first contact']||'',c['last contact']||'',c.classification||'',c.notes||'',c.liUrl||'']
-      .map(function(v){return '"'+String(v).replace(/"/g,'""')+'"';}).join(',');
+      .map(csvCell).join(',');
   });
   document.getElementById('exportArea').value=h.join(',')+'\n'+rows.join('\n');
   openModal('exportModal');
@@ -2356,28 +2389,18 @@ function enterDemo() {
 }
 
 // ════════════════════════════════════════════════════════════════════
-// SECTION 15: IMPACT COUNTERS
-// ════════════════════════════════════════════════════════════════════
-
-function animateImpactCounters() {
-  var targets={impactUsers:1,impactCleanups:1,impactContacts:606};
-  Object.keys(targets).forEach(function(id){
-    var el=document.getElementById(id); if(!el) return;
-    var target=targets[id],current=0,step=Math.ceil(target/40);
-    var iv=setInterval(function(){ current=Math.min(current+step,target); el.textContent=current; if(current>=target) clearInterval(iv); },40);
-  });
-}
-
-// ════════════════════════════════════════════════════════════════════
 // SECTION 16: UTILITIES
 // ════════════════════════════════════════════════════════════════════
 
 function getHdr(msg,name){
-  var h=((msg.payload&&msg.payload.headers)||[]).find(function(h){return h.name===name;});
+  var h=((msg.payload&&msg.payload.headers)||[]).find(function(h){return String(h.name).toLowerCase()===name.toLowerCase();});
   return h?h.value:'';
 }
 function isSpamEmail(email){
-  if(SPAM_PREFIXES.some(function(p){ return email.startsWith(p)||email.includes(p); })) return true;
+  var name = email.split('@')[0];
+  if(SPAM_ANYWHERE.some(function(p){ return name.includes(p); })) return true;
+  if(SPAM_STARTS.some(function(p){ return name.startsWith(p); })) return true;
+  if(SPAM_EXACT.indexOf(name) >= 0) return true;
   var domain = email.split('@')[1] || '';
   if(SPAM_DOMAINS.some(function(d){ return domain.includes(d); })) return true;
   if(SPAM_PATTERNS.some(function(r){ return r.test(email); })) return true;
