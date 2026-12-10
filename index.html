@@ -1420,7 +1420,7 @@ async function startBackgroundSync(fullRescan) {
     document.getElementById('sSync').textContent = nowStr;
     showToast('✓ Done — ' + allContacts.length + ' contacts from ' + Object.keys(found).length + ' threads');
 
-    if (document.getElementById('toggleGContacts').checked) await syncToGoogleContacts();
+    if (gcontactsOn) await syncToGoogleContacts();
 
   } catch(err) {
     console.error('Sync error:', err);
@@ -1594,28 +1594,115 @@ function addNewContact(i, e) {
 // SECTION 5: GOOGLE CONTACTS SYNC
 // ════════════════════════════════════════════════════════════════════
 
-async function syncToGoogleContacts() {
-  var toSync = allContacts.filter(function(c) {
-    return c.classification && c.classification !== 'Exclude';
+var PEOPLE_API = 'https://people.googleapis.com/v1';
+var PERSON_FIELDS = 'emailAddresses,biographies,urls,metadata';
+var gcQueue = Promise.resolve();  // one Google Contacts update at a time
+
+// People API request with waiting and retry when throttled.
+async function peopleRequest(path, method, body) {
+  for (var attempt = 0; ; attempt++) {
+    var res = await gFetch(PEOPLE_API + path, body
+      ? { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+      : undefined);
+    if (res.ok) return res.json();
+    if (res.status === 404) return null;
+    if ((res.status !== 429 && res.status < 500) || attempt >= 6) throw new Error('Google Contacts error ' + res.status);
+    await sleep(Math.min(64000, 2000 * Math.pow(2, attempt)));
+  }
+}
+
+async function loadGooglePeople() {
+  var byEmail = {}, pageToken = '';
+  do {
+    var data = await peopleRequest('/people/me/connections?pageSize=1000&personFields=' + PERSON_FIELDS
+      + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''));
+    (data.connections || []).forEach(function(p) {
+      (p.emailAddresses || []).forEach(function(e) {
+        var key = String(e.value || '').toLowerCase();
+        if (key && !byEmail[key]) byEmail[key] = p;
+      });
+    });
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  return byEmail;
+}
+
+// What GCRM would send; used to skip contacts that have not changed.
+function googleKey(c) {
+  return JSON.stringify([c.name, c.company || '', c.classification || '', c.notes || '', c.liUrl || '']);
+}
+
+// Updates an existing Google Contact without overwriting what you typed there:
+// only an empty or GCRM-written note, and a missing LinkedIn link.
+async function updateGooglePerson(person, c) {
+  var change = {}, fields = [];
+  var note = 'GCRM: ' + c.classification + (c.notes ? '\n' + c.notes : '');
+  var bio = (person.biographies || [])[0];
+  if (!bio || String(bio.value || '').indexOf('GCRM:') === 0) {
+    if (!bio || bio.value !== note) { change.biographies = [{ value: note }]; fields.push('biographies'); }
+  }
+  var urls = person.urls || [];
+  if (c.liUrl && !urls.some(function(u) { return u.value === c.liUrl; })) {
+    change.urls = urls.concat([{ value: c.liUrl, type: 'LinkedIn' }]);
+    fields.push('urls');
+  }
+  if (!fields.length) return false;
+  change.etag = person.etag;
+  change.metadata = person.metadata;
+  await peopleRequest('/' + person.resourceName + ':updateContact?updatePersonFields=' + fields.join(','), 'PATCH', change);
+  return true;
+}
+
+async function pushToGoogle(list) {
+  var toSync = list.filter(function(c) {
+    return c.classification && c.classification !== 'Exclude' && c.gcSynced !== googleKey(c);
   });
-  if (toSync.length === 0) return;
+  if (!toSync.length) return;
   showToast('Syncing ' + toSync.length + ' contacts to Google…');
-  for (var c of toSync.slice(0, 50)) {
+  var added = 0, updated = 0, failed = 0, people = null;
+  for (var c of toSync) {
     try {
-      await gFetch('https://people.googleapis.com/v1/people:createContact', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          names: [{ givenName: c.name.split(' ')[0]||'', familyName: c.name.split(' ').slice(1).join(' ')||'' }],
+      var person = c.gcResource
+        ? await peopleRequest('/' + c.gcResource + '?personFields=' + PERSON_FIELDS) : null;
+      if (!person) {
+        if (!people) people = await loadGooglePeople();
+        person = people[c.email.toLowerCase()];
+      }
+      if (person) {
+        if (await updateGooglePerson(person, c)) updated++;
+      } else {
+        var parts = String(c.name || c.email).split(' ');
+        person = await peopleRequest('/people:createContact', 'POST', {
+          names: [{ givenName: parts[0] || '', familyName: parts.slice(1).join(' ') }],
           emailAddresses: [{ value: c.email }],
           organizations: c.company ? [{ name: c.company }] : [],
           biographies: [{ value: 'GCRM: ' + c.classification + (c.notes ? '\n' + c.notes : '') }],
           urls: c.liUrl ? [{ value: c.liUrl, type: 'LinkedIn' }] : []
-        })
-      });
-    } catch(e) { /* skip individual failures */ }
+        });
+        if (people) people[c.email.toLowerCase()] = person;
+        added++;
+      }
+      c.gcResource = person.resourceName;
+      c.gcSynced = googleKey(c);
+    } catch(e) {
+      console.error('Google Contacts error:', e);
+      failed++;
+      if (failed >= 5) break;
+    }
   }
-  showToast('✓ Google Contacts updated');
+  try { await saveContacts(toSync); } catch(e) { console.error('Could not record Google sync:', e); }
+  showToast(failed
+    ? '⚠ Google Contacts: ' + added + ' added, ' + updated + ' updated, some failed. Try Sync again.'
+    : '✓ Google Contacts: ' + added + ' added, ' + updated + ' updated');
+}
+
+function syncToGoogleContacts(list) {
+  gcQueue = gcQueue.then(function() { return pushToGoogle(list || allContacts); })
+    .catch(function(e) {
+      console.error('Google Contacts error:', e);
+      showToast('⚠ Google Contacts not updated: ' + (e.message || 'unknown error'));
+    });
+  return gcQueue;
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1882,20 +1969,7 @@ async function saveContact() {
   closeModal('contactModal');
   filterLocal();
   showToast('✓ Contact saved');
-  if (document.getElementById('toggleGContacts').checked && selectedCat && selectedCat !== 'Exclude') {
-    try {
-      await gFetch('https://people.googleapis.com/v1/people:createContact', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          names: [{ givenName: activeContact.name.split(' ')[0]||'', familyName: activeContact.name.split(' ').slice(1).join(' ')||'' }],
-          emailAddresses: [{ value: email }],
-          organizations: activeContact.company ? [{ name: activeContact.company }] : [],
-          biographies: [{ value: 'GCRM: '+selectedCat+(notes?'\n'+notes:'') }],
-          urls: liUrl ? [{ value: liUrl, type: 'LinkedIn' }] : []
-        })
-      });
-    } catch(e) { /* skip */ }
-  }
+  if (gcontactsOn && !isDemo) await syncToGoogleContacts([activeContact]);
 }
 
 async function enrichLinkedIn() {
