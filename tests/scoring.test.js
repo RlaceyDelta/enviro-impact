@@ -40,7 +40,7 @@ test('syncing again changes nothing and re-reads nothing', async () => {
   assert.deepEqual(app.figures(A), [11, 3]);
   assert.deepEqual(app.figures(B), [22, 3]);
   assert.equal(app.gmail.reads, reads + 5);
-  assert.equal(app.store.writes, writes + 5);  // only the five records; no contact changed
+  assert.equal(app.store.writes, writes + 7);  // five records and the sync date twice; no contact changed
 });
 
 test('a reply is added once and the keyword is not counted twice', async () => {
@@ -69,12 +69,12 @@ test('subject matching uses whole words', async () => {
 
 test('a Gmail failure saves no scores and records no sync', async () => {
   const app = await synced();
-  app.ctx.localStorage.removeItem('gcrm_lastSync');
+  app.store.docs.set('users/u1/meta/settings', { keywords: KEYWORDS });
   app.gmail.threads[0].messages.push(msg(A, 'Re: kestrelbay site visit', 'x'));
   app.gmail.fail = u => u.pathname.endsWith('/threads/t1');
   await app.sync();
   assert.equal(app.saved(A)['email count'], 3);
-  assert.equal(app.ctx.localStorage.getItem('gcrm_lastSync'), null);
+  assert.equal(app.store.docs.get('users/u1/meta/settings').lastSync, undefined);
   assert.match(app.toasts.at(-1), /Sync stopped/);
 });
 
@@ -84,7 +84,7 @@ test('a database write failure records no sync', async () => {
   app.store.failWrites = true;
   await app.sync();
   assert.equal(app.saved(A), undefined);
-  assert.equal(app.ctx.localStorage.getItem('gcrm_lastSync'), null);
+  assert.equal(app.store.docs.get('users/u1/meta/settings').lastSync, undefined);
 });
 
 test('after a failed load nothing is overwritten', async () => {
@@ -109,4 +109,17 @@ test('saved notes and categories survive a sync', async () => {
   assert.equal(doc.notes, 'keep me');
   assert.equal(doc.classification, 'Client');
   assert.equal(doc['keyword score'], 11);
+});
+
+test('reopening the page reads contacts from the browser copy until something changes', async () => {
+  const app = await synced();
+  let collectionReads = 0;
+  const getDocs = app.store.fb.getDocs;
+  app.store.fb.getDocs = col => { collectionReads++; return getDocs(col); };
+  await app.load();
+  assert.equal(collectionReads, 0);
+  assert.deepEqual(app.figures(A), [11, 3]);
+  app.store.docs.set('users/u1/meta/state', { version: 'changed-elsewhere' });
+  await app.load();
+  assert.equal(collectionReads, 1);
 });

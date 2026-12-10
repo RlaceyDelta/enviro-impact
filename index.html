@@ -737,13 +737,14 @@ var _tokenPending = null;
 var _tokenResolve = null;
 var _needConsent  = false;
 
-// Persisted user data
-var keywords  = JSON.parse(localStorage.getItem('gcrm_kw')    || '["proposal","project","biologix","in situ","ex situ"]');
-var userNotes = JSON.parse(localStorage.getItem('gcrm_notes') || '{}');
-var userCats  = JSON.parse(localStorage.getItem('gcrm_cats')  || '{}');
-var templates = JSON.parse(localStorage.getItem('gcrm_tpls')  || '[]');
-var cats      = JSON.parse(localStorage.getItem('gcrm_cats_custom') || JSON.stringify(DEFAULT_CATS));
-var signature = localStorage.getItem('gcrm_sig') || '';
+// Per-user settings, stored in Firestore (users/{uid}/meta/settings).
+var DEFAULT_KEYWORDS = ["proposal","project","biologix","in situ","ex situ"];
+var keywords  = DEFAULT_KEYWORDS.slice();
+var templates = [];
+var cats      = JSON.parse(JSON.stringify(DEFAULT_CATS));
+var signature = '';
+var gcontactsOn = false;
+var lastSync  = '';
 
 var AVATAR_COLORS = ['#155c2c','#1e40af','#9a3412','#5b21b6','#075985','#92400e','#3730a3','#166534'];
 var SPAM_PREFIXES = ['noreply','no-reply','donotreply','mailer-daemon','postmaster',
@@ -801,10 +802,12 @@ function initAuth() {
     if (user) {
       currentUser = user;
       showApp(user.displayName || user.email, user.photoURL);
-      loadFromFirebase();
+      loadFromFirebase();  // settings first, then contacts
       // Gmail token is fetched on-demand when the user clicks Sync or searches.
       // Do NOT auto-request here — it would trigger a Google popup on every page load.
     } else {
+      // Signed out elsewhere (for example another tab): start clean.
+      if (currentUser) { clearBrowserData(); location.reload(); return; }
       currentUser = null;
       clearGmailToken();
       _tokenClient = null;
@@ -829,14 +832,19 @@ function showLanding() {
   document.getElementById('app').style.display = 'none';
 }
 
-function doSignOut() {
-  var fb = window._firebase;
-  if (fb) fb.signOut(fb.auth);
-  allContacts = []; filtered = [];
-  dataLoaded = false; savedContacts = {}; threadCache = null;
-  _tokenClient = null; _tokenPending = null; currentUser = null;
+function clearBrowserData() {
+  Object.keys(localStorage).filter(function(k) { return k.indexOf('gcrm_') === 0; })
+    .forEach(function(k) { localStorage.removeItem(k); });
   clearGmailToken();
-  showLanding();
+}
+
+// Clearing storage and reloading leaves nothing of this user on screen or in memory.
+async function doSignOut() {
+  var fb = window._firebase;
+  currentUser = null;
+  clearBrowserData();
+  try { if (fb) await fb.signOut(fb.auth); }
+  finally { location.reload(); }
 }
 
 function hasGmailToken() {
@@ -974,19 +982,21 @@ async function loadFromFirebase() {
   dataLoaded = false; savedContacts = {}; threadCache = null;
   try {
     showStateBox('loading', 'Loading your contacts…', 'Reading saved data');
-    var snap = await fb.getDocs(userCollection('contacts'));
+    var settings = await fb.getDoc(userDoc('meta', 'settings'));
+    var rows = await readContactRows();
     if (!currentUser || currentUser.uid !== uid) return;
     var loaded = [];
-    snap.forEach(function(d) {
-      var c = d.data();
+    rows.forEach(function(row) {
+      var c = Object.assign({}, row[1]);
       if (!c.email || savedContacts[c.email]) return;
       delete c._searchScore;
-      savedContacts[c.email] = { id: d.id, data: Object.assign({}, c) };
+      savedContacts[c.email] = { id: row[0], data: JSON.parse(JSON.stringify(c)) };
       loaded.push(c);
     });
     allContacts = loaded;
     dataLoaded = true;
-    document.getElementById('sSync').textContent = localStorage.getItem('gcrm_lastSync') || '—';
+    applySettings(settings.exists() ? settings.data() : {});
+    if (!settings.exists()) await importBrowserSettings();
     if (loaded.length > 0) {
       renderAll();
       showToast('✓ ' + loaded.length + ' contacts loaded');
@@ -1028,6 +1038,42 @@ async function commitWrites(writes) {
   }
 }
 
+// Contacts are kept in this browser with a version number, so reopening the
+// page costs 2 database reads instead of one per contact. Every save changes
+// the version in users/{uid}/meta/state; sign-out removes the copy.
+var cacheVersion = null;  // version the loaded contacts correspond to, or null
+
+function cacheKey() { return 'gcrm_cache_' + currentUser.uid; }
+
+async function serverVersion() {
+  var state = await window._firebase.getDoc(userDoc('meta', 'state'));
+  return state.exists() ? state.data().version : '';
+}
+
+function writeCache() {
+  try {
+    if (cacheVersion === null) { localStorage.removeItem(cacheKey()); return; }
+    var rows = Object.values(savedContacts).map(function(x) { return [x.id, x.data]; });
+    localStorage.setItem(cacheKey(), JSON.stringify({ version: cacheVersion, rows: rows }));
+  } catch(e) {  // browser storage full: just read from the database next time
+    localStorage.removeItem(cacheKey());
+  }
+}
+
+async function readContactRows() {
+  var version = await serverVersion();
+  cacheVersion = version;
+  try {
+    var cache = JSON.parse(localStorage.getItem(cacheKey()));
+    if (cache && cache.version === version) return cache.rows;
+  } catch(e) {}
+  var rows = [];
+  var snap = await window._firebase.getDocs(userCollection('contacts'));
+  snap.forEach(function(d) { rows.push([d.id, d.data()]); });
+  try { localStorage.setItem(cacheKey(), JSON.stringify({ version: version, rows: rows })); } catch(e) {}
+  return rows;
+}
+
 // Writes only the contacts that changed, and only their changed fields.
 // Throws if Firestore refuses the write.
 async function saveContacts(list) {
@@ -1043,8 +1089,65 @@ async function saveContacts(list) {
     writes.push({ ref: userDoc('contacts', id), data: changes, merge: true,
                   done: function() { savedContacts[c.email] = { id: id, data: snapshot }; } });
   });
-  await commitWrites(writes);
+  if (!writes.length) return 0;
+  // If another device saved since we loaded, our browser copy is out of date.
+  if (cacheVersion !== null && await serverVersion() !== cacheVersion) cacheVersion = null;
+  var version = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  localStorage.removeItem(cacheKey());  // until every write has succeeded
+  // The version changes first, so a save that fails part way also forces a re-read.
+  await commitWrites([{ ref: userDoc('meta', 'state'), data: { version: version } }].concat(writes));
+  if (cacheVersion !== null) cacheVersion = version;
+  writeCache();
   return writes.length;
+}
+
+function applySettings(d) {
+  keywords    = Array.isArray(d.keywords)  ? d.keywords  : DEFAULT_KEYWORDS.slice();
+  templates   = Array.isArray(d.templates) ? d.templates : [];
+  cats        = Array.isArray(d.cats)      ? d.cats      : JSON.parse(JSON.stringify(DEFAULT_CATS));
+  signature   = d.signature || '';
+  gcontactsOn = !!d.gcontacts;
+  lastSync    = d.lastSync || '';
+  document.getElementById('sSync').textContent = lastSync || '—';
+  renderKeywords(); populateCatFilter(); loadSettings();
+}
+
+// Returns false (and says so) if the settings could not be saved.
+async function saveSettingsDoc(part) {
+  if (isDemo) return true;
+  if (!currentUser || !dataLoaded) { showToast('⚠ Not saved: your data has not loaded. Reload the page.'); return false; }
+  try {
+    // merge replaces each listed field whole; other fields are left alone
+    await window._firebase.setDoc(userDoc('meta', 'settings'), JSON.parse(JSON.stringify(part)), { merge: true });
+    return true;
+  } catch(e) {
+    console.error('Settings save error:', e);
+    showToast('⚠ Settings not saved: ' + (e.message || 'database error'));
+    return false;
+  }
+}
+
+// One-time move of settings that earlier versions kept only in this browser.
+async function importBrowserSettings() {
+  var read = function(k) { try { return JSON.parse(localStorage.getItem(k)); } catch(e) { return null; } };
+  var kw = read('gcrm_kw'), tpls = read('gcrm_tpls'), custom = read('gcrm_cats_custom');
+  var sig = localStorage.getItem('gcrm_sig'), notes = read('gcrm_notes') || {}, labels = read('gcrm_cats') || {};
+  if (!kw && !tpls && !custom && !sig && !Object.keys(notes).length && !Object.keys(labels).length) return;
+  if (!confirm('This browser holds GCRM settings from before. Add them to your account?\n\nChoose Cancel if someone else used GCRM in this browser.')) return;
+  var part = {};
+  if (Array.isArray(kw)) part.keywords = kw;
+  if (Array.isArray(tpls)) part.templates = tpls;
+  if (Array.isArray(custom)) part.cats = custom;
+  if (sig) part.signature = sig;
+  allContacts.forEach(function(c) {
+    if (!c.notes && notes[c.email]) c.notes = notes[c.email];
+    if (!c.classification && labels[c.email]) c.classification = labels[c.email];
+  });
+  try { await saveContacts(allContacts); } catch(e) { showToast('⚠ Old notes not saved: ' + e.message); return; }
+  if (!await saveSettingsDoc(part)) return;
+  ['gcrm_kw','gcrm_tpls','gcrm_cats_custom','gcrm_sig','gcrm_notes','gcrm_cats','gcrm_lastSync','gcrm_lastSyncDate']
+    .forEach(function(k) { localStorage.removeItem(k); });
+  applySettings(Object.assign({ keywords: keywords, templates: templates, cats: cats, signature: signature }, part));
 }
 
 // Saves one contact; tells the user and returns false if it fails.
@@ -1205,7 +1308,7 @@ function applyThreadRecords(records) {
   Object.keys(totals).forEach(function(email) {
     if (byEmail[email]) return;
     byEmail[email] = { name: totals[email].name, email: email, company: extractCo(email),
-      classification: userCats[email] || '', notes: userNotes[email] || '', liUrl: '', liTitle: '' };
+      classification: '', notes: '', liUrl: '', liTitle: '' };
     allContacts.push(byEmail[email]);
   });
 
@@ -1312,7 +1415,8 @@ async function startBackgroundSync(fullRescan) {
 
     // Only now is the sync complete.
     var nowStr = new Date().toLocaleDateString();
-    localStorage.setItem('gcrm_lastSync', nowStr);
+    if (!await saveSettingsDoc({ lastSync: nowStr })) throw new Error('Could not record the sync date');
+    lastSync = nowStr;
     document.getElementById('sSync').textContent = nowStr;
     showToast('✓ Done — ' + allContacts.length + ' contacts from ' + Object.keys(found).length + ' threads');
 
@@ -1769,10 +1873,6 @@ async function saveContact() {
   var email = activeContact.email;
   var notes = document.getElementById('mNotes').value;
   var liUrl = document.getElementById('mLIUrl').value.trim();
-  userCats[email]  = selectedCat;
-  userNotes[email] = notes;
-  localStorage.setItem('gcrm_cats',  JSON.stringify(userCats));
-  localStorage.setItem('gcrm_notes', JSON.stringify(userNotes));
   activeContact.classification = selectedCat;
   activeContact.notes = notes;
   activeContact.liUrl = liUrl;
@@ -1834,7 +1934,7 @@ async function generateReconnect() {
   var c = activeContact;
   if (!c) { box.innerHTML = '<div style="padding:20px;color:var(--sage)">No contact selected</div>'; return; }
 
-  var sig = localStorage.getItem('gcrm_sig') || '';
+  var sig = signature;
 
   var emailHistory = '';
   var gotRealEmails = false;
@@ -1976,14 +2076,14 @@ function saveTpl() {
   var body=document.getElementById('tplBody').value.trim();
   if(!name||!body){ showToast('Fill in both fields'); return; }
   templates.push({name,body});
-  localStorage.setItem('gcrm_tpls',JSON.stringify(templates));
-  hideTplEditor(); renderTpls(); showToast('✓ Template saved');
+  saveSettingsDoc({ templates: templates }).then(function(ok) { if (ok) showToast('✓ Template saved'); });
+  hideTplEditor(); renderTpls();
 }
-function delTpl(e,i){ e.stopPropagation(); templates.splice(i,1); localStorage.setItem('gcrm_tpls',JSON.stringify(templates)); renderTpls(); }
+function delTpl(e,i){ e.stopPropagation(); templates.splice(i,1); saveSettingsDoc({ templates: templates }); renderTpls(); }
 function useTpl(i) {
   var t=templates[i]; if(!t||!activeContact) return;
   var c=activeContact;
-  var sig=localStorage.getItem('gcrm_sig')||'';
+  var sig=signature;
   var body=t.body
     .replace(/\{name\}/g,c.name||'')
     .replace(/\{company\}/g,c.company||'')
@@ -2009,9 +2109,9 @@ function renderCatEdList() {
 function addCat() { cats.push({name:'New Category',color:'#155c2c',bg:'#d6f5e3',cls:'p-none'}); renderCatEdList(); }
 function delCat(i) { cats.splice(i,1); renderCatEdList(); }
 function saveCats() {
-  localStorage.setItem('gcrm_cats_custom',JSON.stringify(cats));
+  saveSettingsDoc({ cats: cats }).then(function(ok) { if (ok) showToast('✓ Categories saved'); });
   populateCatFilter(); buildCatGrid();
-  closeModal('catEditorModal'); showToast('✓ Categories saved');
+  closeModal('catEditorModal');
 }
 function populateCatFilter() {
   var opts = '<option value="">All Categories</option>' + cats.map(function(c){return '<option>'+esc(c.name)+'</option>';}).join('');
@@ -2039,10 +2139,10 @@ function confirmKw() {
   var val=document.getElementById('kwInput').value.trim().toLowerCase();
   if(val && !keywords.includes(val)){
     keywords.push(val);
-    localStorage.setItem('gcrm_kw',JSON.stringify(keywords));
+    saveSettingsDoc({ keywords: keywords });
     renderKeywords();
     closeModal('kwModal');
-    showToast('✓ Keyword "'+val+'" added — click ↺ Full Rescan to apply to all history');
+    showToast('✓ Keyword "'+val+'" added — click ⟳ Sync Gmail to apply');
   } else {
     closeModal('kwModal');
   }
@@ -2051,9 +2151,9 @@ function rmKw(i,e){
   e.stopPropagation();
   var removed = keywords[i];
   keywords.splice(i,1);
-  localStorage.setItem('gcrm_kw',JSON.stringify(keywords));
+  saveSettingsDoc({ keywords: keywords });
   renderKeywords();
-  showToast('✓ Keyword "'+removed+'" removed — click ↺ Full Rescan to apply');
+  showToast('✓ Keyword "'+removed+'" removed — click ⟳ Sync Gmail to apply');
 }
 
 function setPreset(p,el) {
@@ -2074,15 +2174,14 @@ function setPreset(p,el) {
 // ════════════════════════════════════════════════════════════════════
 
 function loadSettings() {
-  var sig=localStorage.getItem('gcrm_sig')||'';
-  document.getElementById('sigArea').value=sig;
-  signature=sig;
+  document.getElementById('sigArea').value = signature;
+  document.getElementById('toggleGContacts').checked = gcontactsOn;
 }
-function saveSettings() {
-  signature=document.getElementById('sigArea').value.trim();
-  localStorage.setItem('gcrm_sig',signature);
+async function saveSettings() {
+  signature = document.getElementById('sigArea').value.trim();
+  gcontactsOn = document.getElementById('toggleGContacts').checked;
   closeModal('settingsModal');
-  showToast('✓ Settings saved');
+  if (await saveSettingsDoc({ signature: signature, gcontacts: gcontactsOn })) showToast('✓ Settings saved');
 }
 
 async function importSignatureFromGmail() {
@@ -2278,7 +2377,7 @@ async function runAiCmd() {
               c.notes||''].filter(Boolean).join(' | ');
     }).join('\n');
 
-  var sig = localStorage.getItem('gcrm_sig') || '';
+  var sig = signature;
 
   var systemPrompt = 'You are an AI assistant for a business CRM called GCRM. This is a conversation — remember context from earlier messages.\n\n'
     + 'The user has ' + allContacts.length + ' contacts. Top contacts by email volume:\n\n'

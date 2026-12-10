@@ -81,11 +81,12 @@ function loadApp({ threads = [], store = fakeFirestore(), keywords } = {}) {
   const storage = () => {
     const m = new Map();
     return { getItem: k => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)),
-      removeItem: k => m.delete(k), key: i => [...m.keys()][i], get length() { return m.size; } };
+      removeItem: k => m.delete(k) };
   };
   const toasts = [];
   const ctx = {
     console: { log() {}, warn() {}, error() {} },
+    location: { hostname: 'localhost', reload() {} },
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     localStorage: storage(), sessionStorage: storage(),
     document: {
@@ -104,7 +105,8 @@ function loadApp({ threads = [], store = fakeFirestore(), keywords } = {}) {
   ctx.currentUser = user;
   ctx.sessionStorage.setItem('gcrm_token', 'fake');
   ctx.sessionStorage.setItem('gcrm_token_exp', String(Date.now() + 3600000));
-  if (keywords) ctx.keywords = keywords.slice();
+  const settings = 'users/u1/meta/settings';
+  if (keywords && !store.docs.has(settings)) store.docs.set(settings, { keywords });
   return {
     ctx, gmail, store, toasts, elements,
     async load() { await ctx.loadFromFirebase(); },
