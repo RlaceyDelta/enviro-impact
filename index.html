@@ -669,19 +669,23 @@ var CONTACTS_SCOPE   = 'https://www.googleapis.com/auth/contacts';
 var CF_WORKER_URL    = 'https://restless-rice-8655.rlacey.workers.dev';
 
 // ── AI PROXY HELPER ─────────────────────────────────────────────────
-// All Anthropic calls go through the Cloudflare Worker — key never touches the browser.
-// Set your Worker URL once in ⚙ Settings and it's saved to localStorage.
+// All Anthropic calls go through the Cloudflare Worker (worker/gcrm-proxy.js),
+// which holds the key and only accepts signed-in GCRM users.
 async function aiPost(payload) {
-  var workerUrl = CF_WORKER_URL;
-  if (!workerUrl) {
-    throw new Error('AI proxy not configured — contact support');
-  }
-  var res = await fetch(workerUrl, {
+  var fb = window._firebase;
+  var user = fb && fb.auth.currentUser;
+  if (!user) throw new Error('Sign in with Google to use the AI features');
+  var idToken = await user.getIdToken();
+  var res = await fetch(CF_WORKER_URL, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + idToken },
     body: JSON.stringify(payload)
   });
-  if (!res.ok) throw new Error('Worker error ' + res.status);
+  if (!res.ok) {
+    var detail = '';
+    try { detail = (await res.json()).error.message; } catch(e) {}
+    throw new Error(detail || 'AI service error ' + res.status);
+  }
   return res.json();
 }
 
@@ -2144,7 +2148,10 @@ async function runAiCmd() {
     + 'Signature to append to all drafts:\n' + (sig || '[No signature set]');
 
   // Build messages array (full conversation history for context)
-  var messages = aiChatHistory.map(function(m) {
+  // Only the recent part of a long chat is sent (the relay limits request size).
+  var recent = aiChatHistory.slice(-21);
+  while (recent.length && recent[0].role !== 'user') recent.shift();
+  var messages = recent.map(function(m) {
     return { role: m.role, content: m.content };
   });
 
