@@ -1,6 +1,8 @@
 // GCRM — Cloudflare Worker: Anthropic API proxy
 //
 // Only signed-in GCRM users, calling from the GCRM site, can use it.
+// For local testing only, set the variable ALLOW_LOCALHOST to "true" to also
+// accept http://localhost pages. Leave it unset in production.
 // The Anthropic key is the encrypted Worker variable ANTHROPIC_KEY. Never put it in this file.
 //
 // Optional variable ALLOWED_EMAILS (comma separated): if set, only these
@@ -30,13 +32,14 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-function isAllowedOrigin(origin) {
-  return origin === SITE_ORIGIN || /^http:\/\/localhost(:\d+)?$/.test(origin || '');
+function isAllowedOrigin(origin, env) {
+  if (origin === SITE_ORIGIN) return true;
+  return env.ALLOW_LOCALHOST === 'true' && /^http:\/\/localhost(:\d+)?$/.test(origin || '');
 }
 
-function reply(status, body, origin, extra) {
+function reply(env, status, body, origin, extra) {
   const headers = { 'Content-Type': 'application/json', 'Vary': 'Origin', ...extra };
-  if (isAllowedOrigin(origin)) headers['Access-Control-Allow-Origin'] = origin;
+  if (isAllowedOrigin(origin, env)) headers['Access-Control-Allow-Origin'] = origin;
   return new Response(body === null ? null : JSON.stringify(body), { status, headers });
 }
 
@@ -157,11 +160,11 @@ function cleanRequest(body) {
 export default {
   async fetch(request, env) {
     const origin = request.headers.get('Origin');
-    if (!isAllowedOrigin(origin)) {
-      return reply(403, { error: { message: 'This origin is not allowed.' } }, origin);
+    if (!isAllowedOrigin(origin, env)) {
+      return reply(env, 403, { error: { message: 'This origin is not allowed.' } }, origin);
     }
     if (request.method === 'OPTIONS') {
-      return reply(204, null, origin, {
+      return reply(env, 204, null, origin, {
         'Access-Control-Allow-Methods': 'POST, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         'Access-Control-Max-Age': '86400',
@@ -201,13 +204,13 @@ export default {
         console.warn('Anthropic error', upstream.status);
         throw new HttpError(502, 'The AI service returned an error (' + upstream.status + '). Try again later.');
       }
-      return reply(200, await upstream.json(), origin);
+      return reply(env, 200, await upstream.json(), origin);
     } catch (err) {
       if (!(err instanceof HttpError)) {
         console.error(err);
-        return reply(500, { error: { message: 'The AI relay had a problem. Try again.' } }, origin);
+        return reply(env, 500, { error: { message: 'The AI relay had a problem. Try again.' } }, origin);
       }
-      return reply(err.status, { error: { message: err.message } }, origin,
+      return reply(env, err.status, { error: { message: err.message } }, origin,
         err.retryAfter ? { 'Retry-After': String(err.retryAfter) } : undefined);
     }
   },

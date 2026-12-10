@@ -37,13 +37,13 @@ function token(over = {}, header = {}) {
 
 const SITE = 'https://www.enviro-impact.com';
 const GOOD = { model: 'claude-haiku-4-5-20251001', max_tokens: 99999, tools: [{}], messages: [{ role: 'user', content: 'hi' }] };
-function call({ origin = SITE, auth = token(), body = GOOD, method = 'POST' } = {}) {
+function call({ origin = SITE, auth = token(), body = GOOD, method = 'POST', env = {} } = {}) {
   const headers = {};
   if (origin) headers.Origin = origin;
   if (auth) headers.Authorization = 'Bearer ' + auth;
   return worker.fetch(new Request('https://relay.test/', {
     method, headers, body: method === 'POST' ? JSON.stringify(body) : undefined,
-  }), { ANTHROPIC_KEY: 'test-only' });
+  }), { ANTHROPIC_KEY: 'test-only', ...env });
 }
 
 test('valid sign-in is forwarded with capped, filtered fields', async () => {
@@ -55,8 +55,11 @@ test('valid sign-in is forwarded with capped, filtered fields', async () => {
   assert.equal(sent[0].tools, undefined);
 });
 
-test('localhost is allowed for testing; other origins are not', async () => {
-  assert.equal((await call({ origin: 'http://localhost:8000', auth: token({ sub: 'u2' }) })).status, 200);
+test('only the site is allowed; localhost only when switched on', async () => {
+  const local = { origin: 'http://localhost:5000', auth: token({ sub: 'u2' }) };
+  assert.equal((await call(local)).status, 403);
+  assert.equal((await call({ ...local, method: 'OPTIONS' })).status, 403);
+  assert.equal((await call({ ...local, env: { ALLOW_LOCALHOST: 'true' } })).status, 200);
   assert.equal((await call({ origin: 'https://evil.example' })).status, 403);
   assert.equal((await call({ origin: null })).status, 403);
   assert.equal((await call({ method: 'OPTIONS' })).status, 204);
