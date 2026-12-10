@@ -1119,17 +1119,34 @@ async function listThreads(query) {
   return out;
 }
 
+// ── SCORING (Robert's rule) ─────────────────────────────────────────
+// Per conversation and per keyword: 10 if the keyword is in any message
+// subject, otherwise 1 if Gmail finds it in the conversation, otherwise 0.
+// A keyword in both subject and body therefore scores 10.
+function plainWords(s) {
+  return ' ' + String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim() + ' ';
+}
+function threadPoints(subjects, hits, kws) {
+  var words = subjects.map(plainWords);
+  return kws.reduce(function(total, kw) {
+    var k = plainWords(kw);
+    if (k.trim() && words.some(function(s) { return s.indexOf(k) >= 0; })) return total + 10;
+    return total + (hits.indexOf(kw) >= 0 ? 1 : 0);
+  }, 0);
+}
+
 // One record per conversation: who is in it and what it contributes.
 // Re-reading a conversation replaces its record, so nothing is counted twice.
 function buildThreadRecord(thread, hits, kws, myEmail) {
-  var snippet = (thread.snippet || '').toLowerCase();
   var people = {};
   var messageIds = [];
+  var subjects = [];
 
   (thread.messages || []).forEach(function(msg) {
     messageIds.push(msg.id);
     var from    = getHdr(msg, 'From')    || '';
     var subject = getHdr(msg, 'Subject') || '';
+    subjects.push(subject);
     var date    = new Date(getHdr(msg, 'Date') || NaN);
     if (isNaN(date)) date = new Date(Number(msg.internalDate) || Date.now());
     var day = date.toISOString().slice(0, 10);
@@ -1150,17 +1167,10 @@ function buildThreadRecord(thread, hits, kws, myEmail) {
       if (seen[email] || email === myEmail || isSpamEmail(email)) return;
       seen[email] = true;
       var nameMatch = raw.match(new RegExp('"?([^"<,]+)"?\\s*<\\s*' + email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*>', 'i'));
-      var points = 0;
-      var searchText = (subject + ' ' + snippet).toLowerCase();
-      kws.forEach(function(kw) {
-        var m = searchText.match(new RegExp(kw.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), 'gi'));
-        points += m ? m.length : 1;
-      });
       var p = people[email];
       if (!p) p = people[email] = { email: email, name: nameMatch ? nameMatch[1].trim() : email.split('@')[0],
-                                    count: 0, points: 0, first: day, last: day, subject: subject };
+                                    count: 0, first: day, last: day, subject: subject };
       p.count += 1;
-      p.points += points;
       if (day < p.first) p.first = day;
       if (day >= p.last) { p.last = day; p.subject = subject; }
     });
@@ -1171,6 +1181,7 @@ function buildThreadRecord(thread, hits, kws, myEmail) {
     kwKey: JSON.stringify(kws),
     hits: hits,
     messageIds: messageIds,
+    points: threadPoints(subjects, hits, kws),  // counted once for each person in the conversation
     contacts: Object.values(people)
   };
 }
@@ -1183,7 +1194,7 @@ function applyThreadRecords(records) {
     (rec.contacts || []).forEach(function(p) {
       var t = totals[p.email];
       if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, first: p.first, last: p.last, subject: p.subject };
-      t.score += (p.points || 0);
+      t.score += (rec.points || 0);
       t.count += p.count;
       if (p.first < t.first) t.first = p.first;
       if (p.last >= t.last) { t.last = p.last; t.subject = p.subject; }
