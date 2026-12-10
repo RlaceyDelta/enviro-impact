@@ -820,7 +820,7 @@ function showApp(name, photoURL) {
   document.getElementById('uName').textContent = name.split(' ')[0];
   document.getElementById('dateTo').value = new Date().toISOString().slice(0,10);
   var av = document.getElementById('uAvatar');
-  if (photoURL) { av.innerHTML = '<img src="'+photoURL+'" alt="">'; }
+  if (photoURL) { av.innerHTML = '<img src="'+esc(safeUrl(photoURL))+'" alt="">'; }
   else { av.textContent = name.charAt(0).toUpperCase(); }
   renderKeywords(); populateCatFilter(); loadSettings(); animateImpactCounters();
 }
@@ -1445,7 +1445,7 @@ function showGmailFound(arr, q) {
   grid.innerHTML  = arr.map(function(c, i) {
     var color = avatarColor(c.email);
     return '<div class="c-card new-found" style="grid-template-columns:46px 1fr auto">'
-      + '<div class="c-avatar" style="background:'+color+'">'+initials(c.name)+'</div>'
+      + '<div class="c-avatar" style="background:'+color+'">'+esc(initials(c.name))+'</div>'
       + '<div class="c-info"><div class="c-name">'+esc(c.name)+'</div>'
       + '<div class="c-email">'+esc(c.email)+'</div>'
       + '<div class="c-co">'+esc(c.company)+'</div>'
@@ -1628,14 +1628,14 @@ function renderContacts() {
     var pCls = !lastDate ? 'pc' : lastDate > ninety ? 'ph' : lastDate > oneYear ? 'pw' : 'pc';
     var aLbl = !lastDate ? '' : lastDate > ninety ? 'Active' : lastDate > oneYear ? 'Recent' : 'Cold';
     var catHtml = cat
-      ? '<span class="cat-pill '+(catInfo?catInfo.cls:'p-none')+'" style="'+(catInfo?'background:'+catInfo.bg+';color:'+catInfo.color:'')+'">' + esc(cat) + '</span>'
+      ? '<span class="cat-pill '+(catInfo?esc(catInfo.cls):'p-none')+'" style="'+(catInfo?'background:'+safeColor(catInfo.bg)+';color:'+safeColor(catInfo.color):'')+'">' + esc(cat) + '</span>'
       : '<span class="cat-pill p-none">—</span>';
 
     var avHtml;
-    if (c.liPhoto) {
-      avHtml = '<div class="c-avatar"><img src="'+c.liPhoto+'" alt=""></div>';
+    if (safeUrl(c.liPhoto)) {
+      avHtml = '<div class="c-avatar"><img src="'+esc(safeUrl(c.liPhoto))+'" alt=""></div>';
     } else {
-      avHtml = '<div class="c-avatar" style="background:'+avatarColor(email)+'">'+initials(name)+'</div>';
+      avHtml = '<div class="c-avatar" style="background:'+avatarColor(email)+'">'+esc(initials(name))+'</div>';
     }
 
     var kwPills = '';
@@ -1678,7 +1678,7 @@ function renderContacts() {
       + scoreHtml
       + '<div class="c-meta">'
         + '<div class="c-emails">' + count + ' emails</div>'
-        + '<div class="c-date">' + (last ? last.slice(0,10) : '—') + '</div>'
+        + '<div class="c-date">' + (last ? esc(String(last).slice(0,10)) : '—') + '</div>'
         + (aLbl ? '<div class="act-ind"><div class="pulse ' + pCls + '"></div>' + aLbl + '</div>' : '')
       + '</div>'
       + catHtml
@@ -1726,7 +1726,7 @@ function openContact(idx) {
   activeContact = filtered[idx];
   var c = activeContact, email = c.email || '', name = c.name || email;
   var av = document.getElementById('mAv');
-  if (c.liPhoto) { av.innerHTML = '<img src="'+c.liPhoto+'" alt="">'; }
+  if (safeUrl(c.liPhoto)) { av.innerHTML = '<img src="'+esc(safeUrl(c.liPhoto))+'" alt="">'; }
   else { av.textContent = initials(name); av.style.background = avatarColor(email); }
   document.getElementById('mName').textContent   = name;
   document.getElementById('mEmail').textContent  = email;
@@ -1738,7 +1738,7 @@ function openContact(idx) {
   document.getElementById('mNotes').value        = c.notes  || '';
   document.getElementById('mLIUrl').value        = c.liUrl  || '';
   var liLink = document.getElementById('mLI');
-  if (c.liUrl) { liLink.href = c.liUrl; liLink.style.display = 'inline-flex'; }
+  if (safeUrl(c.liUrl)) { liLink.href = safeUrl(c.liUrl); liLink.style.display = 'inline-flex'; }
   else { liLink.style.display = 'none'; }
   var ai = c['ai summary'] || '';
   document.getElementById('mAiBox').style.display = ai ? 'block' : 'none';
@@ -1750,13 +1750,15 @@ function openContact(idx) {
 }
 
 function buildCatGrid() {
-  document.getElementById('mCatGrid').innerHTML = cats.map(function(cat) {
+  document.getElementById('mCatGrid').innerHTML = cats.map(function(cat, i) {
     var sel = selectedCat === cat.name;
-    return '<button class="cat-opt'+(sel?' selected':'')+'" style="background:'+cat.bg+';color:'+cat.color+';border-color:'+cat.bg+'" onclick="selectCat(\''+cat.name+'\')">' + esc(cat.name) + '</button>';
+    return '<button class="cat-opt'+(sel?' selected':'')+'" style="background:'+safeColor(cat.bg)+';color:'+safeColor(cat.color)+';border-color:'+safeColor(cat.bg)+'" onclick="selectCat('+i+')">' + esc(cat.name) + '</button>';
   }).join('');
 }
 
-function selectCat(name) {
+function selectCat(i) {
+  if (!cats[i]) return;
+  var name = cats[i].name;
   selectedCat = selectedCat === name ? '' : name;
   document.querySelectorAll('.cat-opt').forEach(function(b) {
     b.classList.toggle('selected', b.textContent.trim() === selectedCat);
@@ -1803,7 +1805,8 @@ async function enrichLinkedIn() {
   if (!liUrl) { showToast('Paste a LinkedIn URL first'); return; }
   activeContact.liUrl = liUrl;
   var liLink = document.getElementById('mLI');
-  liLink.href = liUrl; liLink.style.display = 'inline-flex';
+  if (safeUrl(liUrl)) { liLink.href = safeUrl(liUrl); liLink.style.display = 'inline-flex'; }
+  else { liLink.style.display = 'none'; }
   var master = allContacts.find(function(x) { return x.email === activeContact.email; });
   if (master) master.liUrl = liUrl;
   var saved = await saveContactToFirebase(activeContact);
@@ -1998,7 +2001,7 @@ function useTpl(i) {
 function renderCatEdList() {
   document.getElementById('catEdList').innerHTML = cats.map(function(cat,i) {
     return '<div class="cat-ed-item">'
-      + '<input type="color" class="cat-ed-color" value="'+cat.color+'" onchange="cats['+i+'].color=this.value;cats['+i+'].bg=this.value+\'22\'">'
+      + '<input type="color" class="cat-ed-color" value="'+safeColor(cat.color)+'" onchange="cats['+i+'].color=this.value;cats['+i+'].bg=this.value+\'22\'">'
       + '<input type="text" class="cat-ed-name" value="'+esc(cat.name)+'" onchange="cats['+i+'].name=this.value">'
       + '<button class="cat-ed-del" onclick="delCat('+i+')">×</button>'
       + '</div>';
@@ -2220,7 +2223,13 @@ function extractCo(email){
 }
 function openModal(id) { document.getElementById(id).classList.add('open'); if(id==='catEditorModal') renderCatEdList(); }
 function closeModal(id){ document.getElementById(id).classList.remove('open'); }
-function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function esc(s){
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+// Only web addresses are allowed as links or pictures.
+function safeUrl(u){ u = String(u || '').trim(); return /^https?:\/\//i.test(u) ? u : ''; }
+function safeColor(c){ return /^#[0-9a-f]{3,8}$/i.test(String(c || '')) ? c : '#6b7280'; }
 function showToast(msg){
   var t=document.getElementById('toast');
   t.textContent=msg; t.classList.add('show');
@@ -2347,18 +2356,20 @@ function parseAiContacts(text) {
 }
 
 function renderAiContactList() {
-  document.getElementById('aiContactList').innerHTML = aiMatchedContacts.map(function(c) {
+  document.getElementById('aiContactList').innerHTML = aiMatchedContacts.map(function(c, i) {
     var sel = aiSelectedContacts[c.email];
-    return '<div class="ai-contact-card' + (sel ? ' selected' : '') + '" onclick="toggleAiContact(\'' + c.email.replace(/'/g,"\\'") + '\')">'
+    return '<div class="ai-contact-card' + (sel ? ' selected' : '') + '" onclick="toggleAiContact(' + i + ')">'
       + '<div class="ai-check">' + (sel ? '✓' : '') + '</div>'
-      + '<div class="c-avatar" style="background:' + avatarColor(c.email) + ';width:26px;height:26px;font-size:10px;border-radius:7px;flex-shrink:0">' + initials(c.name||c.email) + '</div>'
+      + '<div class="c-avatar" style="background:' + avatarColor(c.email) + ';width:26px;height:26px;font-size:10px;border-radius:7px;flex-shrink:0">' + esc(initials(c.name||c.email)) + '</div>'
       + '<div style="min-width:0"><div style="font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:120px">' + esc(c.name||c.email) + '</div>'
       + '<div style="font-size:10px;color:var(--sage)">' + esc(c.company||c.email.split('@')[1]||'') + '</div></div>'
       + '</div>';
   }).join('');
 }
 
-function toggleAiContact(email) {
+function toggleAiContact(i) {
+  if (!aiMatchedContacts[i]) return;
+  var email = aiMatchedContacts[i].email;
   aiSelectedContacts[email] = !aiSelectedContacts[email];
   renderAiContactList();
 }
