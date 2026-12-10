@@ -455,7 +455,7 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
     </div>
     <div class="date-row">
       <span class="date-lbl">Date range:</span>
-      <input type="date" class="date-inp" id="dateFrom" value="2020-01-01">
+      <input type="date" class="date-inp" id="dateFrom">
       <span style="font-size:12px;color:var(--sage)">to</span>
       <input type="date" class="date-inp" id="dateTo">
       <button class="preset active" onclick="setPreset('all',this)">All Time</button>
@@ -818,7 +818,6 @@ function showApp(name, photoURL) {
   document.getElementById('app').style.display = 'flex';
   document.getElementById('app').style.flexDirection = 'column';
   document.getElementById('uName').textContent = name.split(' ')[0];
-  document.getElementById('dateTo').value = new Date().toISOString().slice(0,10);
   var av = document.getElementById('uAvatar');
   if (photoURL) { av.innerHTML = '<img src="'+esc(safeUrl(photoURL))+'" alt="">'; }
   else { av.textContent = name.charAt(0).toUpperCase(); }
@@ -2064,9 +2063,9 @@ function setPreset(p,el) {
   if(p==='1y') from.setFullYear(now.getFullYear()-1);
   else if(p==='2y') from.setFullYear(now.getFullYear()-2);
   else if(p==='5y') from.setFullYear(now.getFullYear()-5);
-  else from=new Date('2000-01-01');
-  document.getElementById('dateFrom').value=from.toISOString().slice(0,10);
-  document.getElementById('dateTo').value=now.toISOString().slice(0,10);
+  var all = p==='all';  // empty dates mean no date limit
+  document.getElementById('dateFrom').value=all?'':from.toISOString().slice(0,10);
+  document.getElementById('dateTo').value=all?'':now.toISOString().slice(0,10);
   filterLocal();
 }
 
@@ -2448,7 +2447,6 @@ async function sendGmailMessage(to, subject, body) {
 }
 
 // ── INIT ─────────────────────────────────────────────────────────────
-document.getElementById('dateTo').value=new Date().toISOString().slice(0,10);
 setTimeout(initAuth, 500);
 </script>
 </body>
