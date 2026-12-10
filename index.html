@@ -1219,13 +1219,14 @@ async function listThreads(query) {
 function plainWords(s) {
   return ' ' + String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim() + ' ';
 }
+function keywordPoints(words, hits, kw) {
+  var k = plainWords(kw);
+  if (k.trim() && words.some(function(s) { return s.indexOf(k) >= 0; })) return 10;
+  return hits.indexOf(kw) >= 0 ? 1 : 0;
+}
 function threadPoints(subjects, hits, kws) {
   var words = subjects.map(plainWords);
-  return kws.reduce(function(total, kw) {
-    var k = plainWords(kw);
-    if (k.trim() && words.some(function(s) { return s.indexOf(k) >= 0; })) return total + 10;
-    return total + (hits.indexOf(kw) >= 0 ? 1 : 0);
-  }, 0);
+  return kws.reduce(function(total, kw) { return total + keywordPoints(words, hits, kw); }, 0);
 }
 
 // One record per conversation: who is in it and what it contributes.
@@ -1275,6 +1276,7 @@ function buildThreadRecord(thread, hits, kws, myEmail) {
     hits: hits,
     messageIds: messageIds,
     points: threadPoints(subjects, hits, kws),  // counted once for each person in the conversation
+    matched: kws.filter(function(kw) { return keywordPoints(subjects.map(plainWords), hits, kw) > 0; }),
     contacts: Object.values(people)
   };
 }
@@ -1286,7 +1288,9 @@ function applyThreadRecords(records) {
   records.forEach(function(rec) {
     (rec.contacts || []).forEach(function(p) {
       var t = totals[p.email];
-      if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, first: p.first, last: p.last, subject: p.subject };
+      if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, first: p.first, last: p.last, subject: p.subject, matched: {} };
+      // records saved before 'matched' existed still have the Gmail hits
+      (rec.matched || rec.hits || []).forEach(function(kw) { t.matched[kw] = true; });
       t.score += (rec.points || 0);
       t.count += p.count;
       if (p.first < t.first) t.first = p.first;
@@ -1306,7 +1310,10 @@ function applyThreadRecords(records) {
   allContacts.forEach(function(c) {
     var t = totals[c.email];
     if (!t) {
-      if (!c.manual) { c['keyword score'] = 0; c['email count'] = 0; }
+      if (!c.manual) {
+        c['keyword score'] = 0; c['email count'] = 0;
+        if (c['matched keywords']) c['matched keywords'] = [];
+      }
       return;
     }
     c['keyword score'] = t.score;
@@ -1314,6 +1321,7 @@ function applyThreadRecords(records) {
     c['first contact'] = t.first;
     c['last contact']  = t.last;
     c['last subject']  = t.subject;
+    c['matched keywords'] = Object.keys(t.matched).sort();
   });
 }
 
@@ -1852,13 +1860,16 @@ function renderContacts() {
 
     var kwPills = '';
     if (hasKw && score > 0) {
+      // Keywords that scored in any conversation (subject or body). Contacts not
+      // synced since this was added only have their last subject to go on.
+      var scored = c['matched keywords'];
       var matchedKws = keywords.filter(function(kw) {
-        var subj = (c['last subject'] || '').toLowerCase();
-        return subj.includes(kw.toLowerCase());
+        return scored ? scored.indexOf(kw) >= 0
+          : (c['last subject'] || '').toLowerCase().includes(kw.toLowerCase());
       });
       if (matchedKws.length > 0) {
         kwPills = '<div class="c-kw-pills">'
-          + matchedKws.slice(0,3).map(function(kw){ return '<span class="c-kw-pill">'+esc(kw)+'</span>'; }).join('')
+          + matchedKws.map(function(kw){ return '<span class="c-kw-pill">'+esc(kw)+'</span>'; }).join('')
           + '</div>';
       }
     }

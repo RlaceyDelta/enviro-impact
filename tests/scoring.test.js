@@ -123,3 +123,14 @@ test('reopening the page reads contacts from the browser copy until something ch
   await app.load();
   assert.equal(collectionReads, 1);
 });
+
+test('a tag shows for every keyword that scored, in the subject or the body', async () => {
+  const app = await synced();
+  const card = email => app.elements.cGrid.innerHTML.split('class="c-card').find(c => c.includes(email));
+  const tags = email => [...card(email).matchAll(/c-kw-pill">([^<]+)</g)].map(m => m[1]);
+  assert.deepEqual(tags(A), ['kestrelbay', 'torvane']);          // torvane is only in a body
+  assert.deepEqual(tags(B), ['kestrelbay', 'torvane', 'quillmoor']);
+  app.ctx.keywords = ['torvane'];
+  await app.sync();
+  assert.deepEqual(tags(A), ['torvane']);
+});
