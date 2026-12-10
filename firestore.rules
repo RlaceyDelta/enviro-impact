@@ -1,0 +1,12 @@
+rules_version = '2';
+
+// GCRM database rules: each signed-in user can reach only their own records.
+// Anything not matched here is denied.
+// Publish in Firebase console > Firestore Database > Rules (project gcrm-705ea).
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid}/{document=**} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
