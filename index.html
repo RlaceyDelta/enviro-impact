@@ -2,6 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<script>
+// One secure address only: Google refuses Gmail access from http or other addresses.
+if (/^(www\.)?enviro-impact\.com$/.test(location.hostname) &&
+    (location.protocol !== 'https:' || location.hostname !== 'www.enviro-impact.com')) {
+  location.replace('https://www.enviro-impact.com' + location.pathname + location.search + location.hash);
+}
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>GCRM — Gmail Contact Intelligence</title>
 <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,600;1,400&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
