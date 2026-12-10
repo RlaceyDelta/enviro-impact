@@ -588,7 +588,7 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
     <div class="mo-body">
       <div class="settings-section">
         <div class="settings-title">Email Signature</div>
-        <textarea class="sig-area" id="sigArea" placeholder="Rob Lacey&#10;Delta Remediation&#10;rlacey@deltaremediation.com&#10;www.deltaremediation.com&#10;Calgary, Alberta&#10;T: (403) xxx-xxxx"></textarea>
+        <textarea class="sig-area" id="sigArea" placeholder="Your Name&#10;Your Company&#10;you@example.com&#10;www.example.com&#10;City, Province&#10;T: (000) 000-0000"></textarea>
         <div style="display:flex;gap:8px;margin-top:6px;align-items:center">
           <button class="btn-copy" onclick="importSignatureFromGmail()" style="font-size:11px;padding:5px 12px">⟳ Import from Gmail</button>
           <div class="sig-hint" style="margin-top:0">Auto-appended to all reconnect messages and templates.</div>
@@ -2169,15 +2169,14 @@ function dlCSV() {
 
 function enterDemo() {
   isDemo=true;
+  // Invented people only. Never put real contacts here: this file is public.
   allContacts=[
-    {name:'James Thornton',    email:'jthornton@aecom.com',              company:'AECOM',            'keyword score':142,'email count':28,'first contact':'2019-03-12','last contact':'2026-03-15','last subject':'Re: In Situ Remediation Proposal Phase 2',          classification:'Employee',      notes:'Senior PM on all major bids',liTitle:'Senior Project Manager'},
-    {name:'Sarah Mitchell',    email:'smitchell@tetratech.com',          company:'Tetra Tech',        'keyword score':98, 'email count':19,'first contact':'2020-01-08','last contact':'2026-02-28','last subject':'BioLogix field trial results',                    classification:'Top Client',    notes:'Lead TetraTech contact',liTitle:'Director of Environmental Services'},
-    {name:'Don Kowalski',      email:'don@w2f.ca',                       company:'W2F',               'keyword score':87, 'email count':35,'first contact':'2018-06-20','last contact':'2026-03-30','last subject':'Project proposal follow-up',                      classification:'Top Client',    notes:'Long-standing client since 2018'},
-    {name:'Gavin Overbeeke',   email:'goverbeeke@aelenv.com',            company:'AEL',               'keyword score':79, 'email count':22,'first contact':'2019-11-04','last contact':'2026-04-01','last subject':'BioLogix partnership agreement',                  classification:'Partner',       notes:'Co-authored BioLogix field trials',liTitle:'Environmental Engineer'},
-    {name:'Julie Greer',       email:'jgreer@genomealberta.ca',          company:'Genome Alberta',    'keyword score':67, 'email count':14,'first contact':'2021-05-17','last contact':'2026-01-26','last subject':'In Situ funding discussion',                      classification:'Prospect',      notes:'Genome Alberta funding interest'},
-    {name:'Keith Fraser',      email:'fraser.keith@aecom.com',           company:'AECOM',             'keyword score':61, 'email count':16,'first contact':'2022-09-01','last contact':'2025-11-27','last subject':'Ex Situ project proposal review',                 classification:'Client',        notes:'AECOM Calgary office'},
-    {name:'Marcus Reid',       email:'mreid@gov.ab.ca',                  company:'Alberta Environment','keyword score':24,'email count':7, 'first contact':'2020-11-22','last contact':'2025-06-15','last subject':'Regulatory compliance discussion',                classification:'Government',    notes:'Alberta Environment contact'},
-    {name:'Michael Lawrenchuk',email:'mlawrenchuk@foxlakecreenation.com',company:'Fox Lake Cree Nation','keyword score':48,'email count':44,'first contact':'2023-01-15','last contact':'2026-01-15','last subject':'Environmental stewardship project',             classification:'First Nations', notes:'Fox Lake Cree Nation representative'},
+    {name:'Alex Example', email:'alex@example.com', company:'Example Engineering', 'keyword score':142, 'email count':28, 'first contact':'2024-03-01', 'last contact':'2026-05-20', 'last subject':'Sample project update', classification:'Top Client', notes:'Invented sample contact', liTitle:'Director'},
+    {name:'Blair Sample', email:'blair@example.org', company:'Sample Resources', 'keyword score':98, 'email count':19, 'first contact':'2024-03-01', 'last contact':'2026-05-17', 'last subject':'Sample project update', classification:'Client', notes:'Invented sample contact', liTitle:'Project Manager'},
+    {name:'Casey Placeholder', email:'casey@example.net', company:'Placeholder Labs', 'keyword score':87, 'email count':35, 'first contact':'2024-03-01', 'last contact':'2026-05-14', 'last subject':'Sample project update', classification:'Prospect', notes:'Invented sample contact', liTitle:''},
+    {name:'Devon Testcase', email:'devon@example.com', company:'Testcase Group', 'keyword score':79, 'email count':22, 'first contact':'2024-03-01', 'last contact':'2026-05-11', 'last subject':'Sample project update', classification:'Partner', notes:'Invented sample contact', liTitle:'Founder'},
+    {name:'Emery Madeup', email:'emery@example.org', company:'Madeup Council', 'keyword score':67, 'email count':14, 'first contact':'2024-03-01', 'last contact':'2026-05-08', 'last subject':'Sample project update', classification:'Government', notes:'Invented sample contact', liTitle:''},
+    {name:'Frances Fiction', email:'frances@example.net', company:'Fiction Consulting', 'keyword score':48, 'email count':44, 'first contact':'2024-03-01', 'last contact':'2026-05-05', 'last subject':'Sample project update', classification:'Consultant', notes:'Invented sample contact', liTitle:''},
   ];
   showApp('Demo User','');
   renderAll();
