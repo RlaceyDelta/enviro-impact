@@ -666,7 +666,7 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
 
 <script>
 // ═══════════════════════════════════════════════════════════════════
-// GCRM v8 — Redirect-based sign-in (no popup blocker issues)
+// GCRM v8 — Google popup sign-in, Gmail token via Google Identity Services
 // ═══════════════════════════════════════════════════════════════════
 
 // ── CONFIG ──────────────────────────────────────────────────────────
@@ -731,6 +731,8 @@ var _gmailToken   = null;
 var _tokenExpiry  = 0;
 var _tokenClient  = null;
 var _tokenPending = null;
+var _tokenResolve = null;
+var _needConsent  = false;
 
 // Persisted user data
 var keywords  = JSON.parse(localStorage.getItem('gcrm_kw')    || '["proposal","project","biologix","in situ","ex situ"]');
@@ -752,44 +754,45 @@ var SPAM_PATTERNS = [/^\d{6,}@/,/^[a-f0-9]{8}-[a-f0-9]{4}/,/\.edu\.(tw|in|cn|br)
 var PERSONAL_DOMAINS = ['gmail.com','hotmail.com','yahoo.com','outlook.com','icloud.com','live.com','me.com','msn.com'];
 
 // ════════════════════════════════════════════════════════════════════
-// SECTION 1: AUTH — now uses signInWithRedirect (no popup blocker)
-// Flow: user clicks "Connect with Google" → page redirects to Google
-//       → Google redirects back → getRedirectResult() picks up the user
+// SECTION 1: AUTH
+// Sign-in uses a Firebase Google popup, which also returns the first Gmail
+// token. Later tokens come from one Google Identity Services token client.
 // ════════════════════════════════════════════════════════════════════
 
 function signIn() {
   var fb = window._firebase;
   if (!fb) { setTimeout(signIn, 300); return; }
 
-  // Single Firebase popup — one click, one popup, done.
-  // Firebase handles Google OAuth; we pull the access_token for Gmail API calls.
   fb.signInWithPopup(fb.auth, fb.provider)
     .then(function(result) {
-      var token = result.credential && result.credential.accessToken;
-      if (token) {
-        _gmailToken  = token;
-        _tokenExpiry = Date.now() + (3540 * 1000); // ~59 min
-        sessionStorage.setItem('gcrm_token', token);
-        sessionStorage.setItem('gcrm_token_exp', String(_tokenExpiry));
-      }
+      var cred = fb.GoogleAuthProvider.credentialFromResult(result);
+      if (cred && cred.accessToken) storeGmailToken(cred.accessToken, 3540);
     })
     .catch(function(err) {
-      if (err.code !== 'auth/popup-closed-by-user') {
+      if (err.code === 'auth/popup-blocked') {
+        showToast('Your browser blocked the Google window. Allow pop-ups for this site and try again.');
+      } else if (err.code !== 'auth/popup-closed-by-user') {
         showToast('Sign in failed: ' + err.message);
       }
     });
 }
 
+function storeGmailToken(token, seconds) {
+  _gmailToken  = token;
+  _tokenExpiry = Date.now() + seconds * 1000;
+  sessionStorage.setItem('gcrm_token', token);
+  sessionStorage.setItem('gcrm_token_exp', String(_tokenExpiry));
+}
+
+function clearGmailToken() {
+  _gmailToken = null; _tokenExpiry = 0;
+  sessionStorage.removeItem('gcrm_token');
+  sessionStorage.removeItem('gcrm_token_exp');
+}
+
 function initAuth() {
   var fb = window._firebase;
   if (!fb) { setTimeout(initAuth, 300); return; }
-
-  // Restore cached Gmail token from previous session
-  var cachedToken  = sessionStorage.getItem('gcrm_token');
-  var cachedExpiry = parseInt(sessionStorage.getItem('gcrm_token_exp') || '0');
-  if (cachedToken && Date.now() < cachedExpiry - 120000) {
-    _gmailToken = cachedToken; _tokenExpiry = cachedExpiry;
-  }
 
   fb.onAuthStateChanged(fb.auth, function(user) {
     if (user) {
@@ -799,6 +802,9 @@ function initAuth() {
       // Gmail token is fetched on-demand when the user clicks Sync or searches.
       // Do NOT auto-request here — it would trigger a Google popup on every page load.
     } else {
+      currentUser = null;
+      clearGmailToken();
+      _tokenClient = null;
       showLanding();
     }
   });
@@ -824,116 +830,124 @@ function showLanding() {
 function doSignOut() {
   var fb = window._firebase;
   if (fb) fb.signOut(fb.auth);
-  allContacts = []; filtered = []; _gmailToken = null; _tokenExpiry = 0;
+  allContacts = []; filtered = [];
   _tokenClient = null; _tokenPending = null; currentUser = null;
-  sessionStorage.removeItem('gcrm_token');
-  sessionStorage.removeItem('gcrm_token_exp');
+  clearGmailToken();
   showLanding();
 }
 
-// ensureGmailToken — gets a Gmail API token silently (no popup)
-function ensureGmailToken() {
-  if (_gmailToken && Date.now() < _tokenExpiry - 120000) {
-    return Promise.resolve(_gmailToken);
-  }
+function hasGmailToken() {
+  if (_gmailToken && Date.now() < _tokenExpiry - 120000) return true;
   var cached    = sessionStorage.getItem('gcrm_token');
   var cachedExp = parseInt(sessionStorage.getItem('gcrm_token_exp') || '0');
   if (cached && Date.now() < cachedExp - 120000) {
     _gmailToken = cached; _tokenExpiry = cachedExp;
-    return Promise.resolve(_gmailToken);
+    return true;
   }
-  if (_tokenPending) return _tokenPending;
-
-  _tokenPending = new Promise(function(resolve) {
-    try {
-      if (!_tokenClient) {
-        _tokenClient = google.accounts.oauth2.initTokenClient({
-          client_id: GOOGLE_CLIENT_ID,
-          scope: GMAIL_SCOPE + ' ' + CONTACTS_SCOPE,
-          callback: function() {}
-        });
-      }
-      _tokenClient.callback = function(resp) {
-        _tokenPending = null;
-        if (resp.error || !resp.access_token) {
-          console.warn('Gmail token error:', resp.error);
-          resolve(null);
-          return;
-        }
-        _gmailToken  = resp.access_token;
-        _tokenExpiry = Date.now() + ((resp.expires_in || 3500) * 1000);
-        sessionStorage.setItem('gcrm_token', _gmailToken);
-        sessionStorage.setItem('gcrm_token_exp', String(_tokenExpiry));
-        resolve(_gmailToken);
-      };
-      // prompt:'none' = strictly silent — never shows UI, fails gracefully if token unavailable
-      _tokenClient.requestAccessToken({ prompt: 'none' });
-    } catch(e) {
-      _tokenPending = null;
-      console.error('GIS error:', e);
-      resolve(null);
-    }
-  });
-
-  return _tokenPending;
+  return false;
 }
 
-// Authenticated fetch with auto-refresh
+function finishTokenRequest(token) {
+  var resolve = _tokenResolve;
+  _tokenPending = null; _tokenResolve = null;
+  if (resolve) resolve(token);
+}
+
+// One token client per signed-in user, created on first use.
+function getTokenClient() {
+  if (_tokenClient) return _tokenClient;
+  if (!window.google || !google.accounts || !google.accounts.oauth2) return null;
+  _tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: GOOGLE_CLIENT_ID,
+    scope: GMAIL_SCOPE + ' ' + CONTACTS_SCOPE,
+    login_hint: (currentUser && currentUser.email) || undefined,
+    callback: function(resp) {
+      if (resp.error || !resp.access_token) {
+        console.warn('Gmail token error:', resp.error);
+        _needConsent = true;
+        showToast('Google did not give Gmail access. Click Sync Gmail to try again.');
+        finishTokenRequest(null);
+        return;
+      }
+      if ((resp.scope || '').indexOf(GMAIL_SCOPE) < 0) {
+        _needConsent = true;
+        showToast('Gmail permission was not ticked. Click Sync Gmail and allow reading Gmail.');
+        finishTokenRequest(null);
+        return;
+      }
+      _needConsent = false;
+      storeGmailToken(resp.access_token, Number(resp.expires_in) || 3500);
+      finishTokenRequest(resp.access_token);
+    },
+    error_callback: function(err) {
+      if (err && err.type === 'popup_failed_to_open') {
+        showToast('Your browser blocked the Google window. Allow pop-ups for this site, then click Sync Gmail.');
+      } else if (err && err.type === 'popup_closed') {
+        showToast('The Google window was closed before Gmail connected. Click Sync Gmail to try again.');
+      } else {
+        showToast('Could not connect to Gmail. Click Sync Gmail to try again.');
+      }
+      finishTokenRequest(null);
+    }
+  });
+  return _tokenClient;
+}
+
+// Returns a Gmail token, or null after telling the user why.
+// An empty prompt renews without questions once access has been granted; the
+// browser may still need the request to follow a click.
+function ensureGmailToken() {
+  if (hasGmailToken()) return Promise.resolve(_gmailToken);
+  if (_tokenPending) return _tokenPending;
+
+  var client = getTokenClient();
+  if (!client) {
+    showToast('Google sign-in is still loading. Try again in a moment.');
+    return Promise.resolve(null);
+  }
+  _tokenPending = new Promise(function(resolve) { _tokenResolve = resolve; });
+  var pending = _tokenPending;
+  try {
+    client.requestAccessToken({ prompt: _needConsent ? 'consent' : '' });
+  } catch(e) {
+    console.error('GIS error:', e);
+    finishTokenRequest(null);
+  }
+  return pending;
+}
+
+// Authenticated fetch with one retry if the token has expired
 async function gFetch(url, opts) {
   var token = await ensureGmailToken();
-  if (!token) throw new Error('No Gmail token available');
+  if (!token) throw new Error('Gmail is not connected. Click Sync Gmail.');
   var o = opts || {};
-  o.headers = Object.assign({ 'Authorization': 'Bearer ' + token }, o.headers || {});
+  o.headers = Object.assign({}, o.headers || {}, { 'Authorization': 'Bearer ' + token });
   var resp = await fetch(url, o);
   if (resp.status === 401) {
-    _gmailToken = null; _tokenExpiry = 0;
+    clearGmailToken();
     token = await ensureGmailToken();
-    if (!token) throw new Error('Could not refresh Gmail token');
+    if (!token) throw new Error('Gmail access expired. Click Sync Gmail.');
     o.headers['Authorization'] = 'Bearer ' + token;
     resp = await fetch(url, o);
   }
   return resp;
 }
 
-function getGmailTokenThenSync(fullRescan) {
+async function getGmailTokenThenSync(fullRescan) {
   if (isDemo) { showToast('Demo mode — connect real Gmail to sync'); return; }
   if (bgSyncing) { showToast('Sync already running…'); return; }
+
+  // Ask for the token first, while the browser still counts this as a click.
+  var token = await ensureGmailToken();
+  if (!token) return;
 
   if (fullRescan) {
     if (!confirm('Rescan entire Gmail history from scratch. May take several minutes. Continue?')) return;
     localStorage.removeItem('gcrm_lastSyncDate');
     localStorage.removeItem('gcrm_lastSync');
   }
-
-  var cached    = sessionStorage.getItem('gcrm_token');
-  var cachedExp = parseInt(sessionStorage.getItem('gcrm_token_exp') || '0');
-  if (cached && Date.now() < cachedExp - 120000) {
-    _gmailToken  = cached;
-    _tokenExpiry = cachedExp;
-    showToast(fullRescan ? '↺ Full Rescan started…' : '⟳ Syncing new emails…');
-    startBackgroundSync();
-    return;
-  }
-
-  // Token expired — re-auth via Firebase popup (same as initial sign-in, one click)
-  var fb = window._firebase;
-  if (!fb) { showToast('App not ready — please refresh'); return; }
-  fb.signInWithPopup(fb.auth, fb.provider)
-    .then(function(result) {
-      var token = result.credential && result.credential.accessToken;
-      if (!token) { showToast('Could not get Gmail token — try again'); return; }
-      _gmailToken  = token;
-      _tokenExpiry = Date.now() + (3540 * 1000);
-      sessionStorage.setItem('gcrm_token', token);
-      sessionStorage.setItem('gcrm_token_exp', String(_tokenExpiry));
-      showToast('Gmail connected — scanning...');
-      startBackgroundSync();
-    })
-    .catch(function(err) {
-      if (err.code !== 'auth/popup-closed-by-user') {
-        showToast('Sign in failed: ' + err.message);
-      }
-    });
+  showToast(fullRescan ? '↺ Full Rescan started…' : '⟳ Syncing new emails…');
+  startBackgroundSync();
 }
 
 function forceFullRescan() { getGmailTokenThenSync(true); }
@@ -1218,7 +1232,8 @@ function onSearch() {
 }
 
 async function doGmailSearch(q) {
-  if (isDemo) return;
+  // Typing must never open a Google window.
+  if (isDemo || !hasGmailToken()) return;
   // Bail if user already changed the search box
   if ((document.getElementById('mainSearch').value || '').trim() !== q) return;
   try {
