@@ -720,6 +720,9 @@ var sortMode      = 'recent';
 var isDemo        = false;
 var currentUser   = null;
 var bgSyncing     = false;
+var dataLoaded    = false;  // saved contacts have loaded; nothing is saved before this
+var savedContacts = {};     // email → { id, data } as last read from or written to Firestore
+var threadCache   = null;   // threadId → stored conversation record
 
 // AI Chat state
 var aiChatHistory     = [];   // [{role:'user'|'assistant', content:'...'}]
@@ -831,6 +834,7 @@ function doSignOut() {
   var fb = window._firebase;
   if (fb) fb.signOut(fb.auth);
   allContacts = []; filtered = [];
+  dataLoaded = false; savedContacts = {}; threadCache = null;
   _tokenClient = null; _tokenPending = null; currentUser = null;
   clearGmailToken();
   showLanding();
@@ -943,11 +947,9 @@ async function getGmailTokenThenSync(fullRescan) {
 
   if (fullRescan) {
     if (!confirm('Rescan entire Gmail history from scratch. May take several minutes. Continue?')) return;
-    localStorage.removeItem('gcrm_lastSyncDate');
-    localStorage.removeItem('gcrm_lastSync');
   }
   showToast(fullRescan ? '↺ Full Rescan started…' : '⟳ Syncing new emails…');
-  startBackgroundSync();
+  startBackgroundSync(fullRescan);
 }
 
 function forceFullRescan() { getGmailTokenThenSync(true); }
@@ -957,263 +959,363 @@ function requestGmailAndSync() { getGmailTokenThenSync(false); }
 // SECTION 2: FIREBASE
 // ════════════════════════════════════════════════════════════════════
 
+function userCollection(name) {
+  var fb = window._firebase;
+  return fb.collection(fb.db, 'users', currentUser.uid, name);
+}
+function userDoc(name, id) {
+  var fb = window._firebase;
+  return fb.doc(fb.db, 'users', currentUser.uid, name, id);
+}
+
 async function loadFromFirebase() {
   if (!currentUser) return;
-  var fb = window._firebase;
+  var fb  = window._firebase;
+  var uid = currentUser.uid;
+  dataLoaded = false; savedContacts = {}; threadCache = null;
   try {
     showStateBox('loading', 'Loading your contacts…', 'Reading saved data');
-    var colRef = fb.collection(fb.db, 'users', currentUser.uid, 'contacts');
-    var snap   = await fb.getDocs(colRef);
+    var snap = await fb.getDocs(userCollection('contacts'));
+    if (!currentUser || currentUser.uid !== uid) return;
     var loaded = [];
-    snap.forEach(function(d) { loaded.push(d.data()); });
+    snap.forEach(function(d) {
+      var c = d.data();
+      if (!c.email || savedContacts[c.email]) return;
+      delete c._searchScore;
+      savedContacts[c.email] = { id: d.id, data: Object.assign({}, c) };
+      loaded.push(c);
+    });
+    allContacts = loaded;
+    dataLoaded = true;
+    document.getElementById('sSync').textContent = localStorage.getItem('gcrm_lastSync') || '—';
     if (loaded.length > 0) {
-      allContacts = loaded;
       renderAll();
       showToast('✓ ' + loaded.length + ' contacts loaded');
-      document.getElementById('sSync').textContent = localStorage.getItem('gcrm_lastSync') || '—';
     } else {
       showStateBox('empty', 'No contacts yet', 'Click ⟳ Sync Gmail to start scanning');
     }
   } catch(e) {
     console.error('Firebase load error:', e);
-    showStateBox('empty', 'Ready to scan', 'Click ⟳ Sync Gmail to start');
+    showStateBox('error', 'Could not load your saved contacts',
+      'Reload the page to try again. Syncing and saving are off until they load, so nothing is overwritten.');
   }
 }
 
-async function saveContactToFirebase(contact) {
-  if (!currentUser || isDemo) return;
-  var fb = window._firebase;
-  try {
-    var id = contact.email.replace(/[.#$\[\]/]/g, '_');
-    await fb.setDoc(fb.doc(fb.db, 'users', currentUser.uid, 'contacts', id), contact);
-  } catch(e) { console.error('Firebase save error:', e); }
+// Fields of a contact that differ from what is saved.
+function contactChanges(c) {
+  var before = (savedContacts[c.email] || {}).data || {};
+  var changes = {};
+  Object.keys(c).forEach(function(k) {
+    if (k === '_searchScore' || c[k] === undefined) return;
+    if (JSON.stringify(c[k]) !== JSON.stringify(before[k])) changes[k] = c[k];
+  });
+  return changes;
 }
 
-async function saveAllToFirebase() {
-  if (!currentUser || isDemo || allContacts.length === 0) return;
+function newContactId(email) { return email.replace(/%/g, '%25').replace(/\//g, '%2F'); }
+
+async function commitWrites(writes) {
   var fb = window._firebase;
+  for (var i = 0; i < writes.length; i += 400) {
+    var batch = fb.writeBatch(fb.db);
+    var part = writes.slice(i, i + 400);
+    part.forEach(function(w) {
+      if (w.remove) batch.delete(w.ref);
+      else if (w.merge) batch.set(w.ref, w.data, { merge: true });
+      else batch.set(w.ref, w.data);
+    });
+    await batch.commit();
+    part.forEach(function(w) { if (w.done) w.done(); });
+  }
+}
+
+// Writes only the contacts that changed, and only their changed fields.
+// Throws if Firestore refuses the write.
+async function saveContacts(list) {
+  if (!currentUser || isDemo) return 0;
+  if (!dataLoaded) throw new Error('Saved contacts have not loaded. Reload the page.');
+  var writes = [];
+  list.forEach(function(c) {
+    var changes = contactChanges(c);
+    if (!Object.keys(changes).length) return;
+    var id = savedContacts[c.email] ? savedContacts[c.email].id : newContactId(c.email);
+    var snapshot = JSON.parse(JSON.stringify(c));
+    delete snapshot._searchScore;
+    writes.push({ ref: userDoc('contacts', id), data: changes, merge: true,
+                  done: function() { savedContacts[c.email] = { id: id, data: snapshot }; } });
+  });
+  await commitWrites(writes);
+  return writes.length;
+}
+
+// Saves one contact; tells the user and returns false if it fails.
+async function saveContactToFirebase(contact) {
   try {
-    var chunks = [];
-    for (var i = 0; i < allContacts.length; i += 400) {
-      chunks.push(allContacts.slice(i, i + 400));
-    }
-    for (var ch of chunks) {
-      var batch = fb.writeBatch(fb.db);
-      ch.forEach(function(c) {
-        var id  = c.email.replace(/[.#$\[\]/]/g, '_');
-        var ref = fb.doc(fb.db, 'users', currentUser.uid, 'contacts', id);
-        batch.set(ref, c);
-      });
-      await batch.commit();
-    }
-  } catch(e) { console.error('Firebase batch save error:', e); }
+    await saveContacts([contact]);
+    return true;
+  } catch(e) {
+    console.error('Firebase save error:', e);
+    showToast('⚠ Not saved: ' + (e.message || 'database error'));
+    return false;
+  }
+}
+
+async function loadThreadRecords() {
+  if (threadCache) return threadCache;
+  var snap = await window._firebase.getDocs(userCollection('threads'));
+  var records = {};
+  snap.forEach(function(d) { records[d.id] = d.data(); });
+  threadCache = records;
+  return records;
 }
 
 // ════════════════════════════════════════════════════════════════════
 // SECTION 3: GMAIL SYNC ENGINE
 // ════════════════════════════════════════════════════════════════════
 
-async function startBackgroundSync() {
+var GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me';
+var EMAIL_RE  = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
+
+function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+
+// Stay under Gmail's per-user quota (6,000 units a minute).
+var _units = 2000, _unitsAt = Date.now();
+async function gmailPace(cost) {
+  for (;;) {
+    var now = Date.now();
+    _units = Math.min(2000, _units + (now - _unitsAt) * 0.09);
+    _unitsAt = now;
+    if (_units >= cost) { _units -= cost; return; }
+    await sleep(Math.ceil((cost - _units) / 0.09));
+  }
+}
+
+// GET from Gmail, waiting and retrying when throttled. Returns null for
+// "not found"; throws on any other failure.
+async function gmailGet(url, cost) {
+  for (var attempt = 0; ; attempt++) {
+    await gmailPace(cost);
+    var res = await gFetch(url);
+    if (res.ok) return res.json();
+    if (res.status === 404) return null;
+    var retry = res.status === 429 || res.status >= 500;
+    if (res.status === 403) retry = /rateLimitExceeded/i.test(await res.text());
+    if (!retry || attempt >= 6) throw new Error('Gmail request failed (' + res.status + ')');
+    await sleep(Math.min(64000, 1000 * Math.pow(2, attempt)));
+  }
+}
+
+// IDs of every conversation matching a Gmail query, with their change number.
+async function listThreads(query) {
+  var out = [], pageToken = null;
+  do {
+    var url = GMAIL_API + '/threads?maxResults=500' + (query ? '&q=' + encodeURIComponent(query) : '');
+    if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
+    var data = await gmailGet(url, 10);
+    if (!data) throw new Error('Gmail conversation list not available');
+    out = out.concat(data.threads || []);
+    pageToken = data.nextPageToken || null;
+  } while (pageToken);
+  return out;
+}
+
+// One record per conversation: who is in it and what it contributes.
+// Re-reading a conversation replaces its record, so nothing is counted twice.
+function buildThreadRecord(thread, hits, kws, myEmail) {
+  var snippet = (thread.snippet || '').toLowerCase();
+  var people = {};
+  var messageIds = [];
+
+  (thread.messages || []).forEach(function(msg) {
+    messageIds.push(msg.id);
+    var from    = getHdr(msg, 'From')    || '';
+    var subject = getHdr(msg, 'Subject') || '';
+    var date    = new Date(getHdr(msg, 'Date') || NaN);
+    if (isNaN(date)) date = new Date(Number(msg.internalDate) || Date.now());
+    var day = date.toISOString().slice(0, 10);
+    var fromMatch = from.match(EMAIL_RE);
+    if (!fromMatch) return;
+
+    // Incoming mail counts for the sender; your own mail counts for To and Cc.
+    var raw = from;
+    var addresses = [fromMatch[0]];
+    if (fromMatch[0].toLowerCase() === myEmail) {
+      raw = (getHdr(msg, 'To') || '') + ',' + (getHdr(msg, 'Cc') || '');
+      addresses = raw.match(EMAIL_RE) || [];
+    }
+
+    var seen = {};
+    addresses.forEach(function(a) {
+      var email = a.toLowerCase();
+      if (seen[email] || email === myEmail || isSpamEmail(email)) return;
+      seen[email] = true;
+      var nameMatch = raw.match(new RegExp('"?([^"<,]+)"?\\s*<\\s*' + email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*>', 'i'));
+      var points = 0;
+      var searchText = (subject + ' ' + snippet).toLowerCase();
+      kws.forEach(function(kw) {
+        var m = searchText.match(new RegExp(kw.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), 'gi'));
+        points += m ? m.length : 1;
+      });
+      var p = people[email];
+      if (!p) p = people[email] = { email: email, name: nameMatch ? nameMatch[1].trim() : email.split('@')[0],
+                                    count: 0, points: 0, first: day, last: day, subject: subject };
+      p.count += 1;
+      p.points += points;
+      if (day < p.first) p.first = day;
+      if (day >= p.last) { p.last = day; p.subject = subject; }
+    });
+  });
+
+  return {
+    historyId: String(thread.historyId || ''),
+    kwKey: JSON.stringify(kws),
+    hits: hits,
+    messageIds: messageIds,
+    contacts: Object.values(people)
+  };
+}
+
+// Recalculates every contact's figures from the conversation records.
+// Contacts you typed notes or categories on are kept even with no mail.
+function applyThreadRecords(records) {
+  var totals = {};
+  records.forEach(function(rec) {
+    (rec.contacts || []).forEach(function(p) {
+      var t = totals[p.email];
+      if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, first: p.first, last: p.last, subject: p.subject };
+      t.score += (p.points || 0);
+      t.count += p.count;
+      if (p.first < t.first) t.first = p.first;
+      if (p.last >= t.last) { t.last = p.last; t.subject = p.subject; }
+    });
+  });
+
+  var byEmail = {};
+  allContacts.forEach(function(c) { byEmail[c.email] = c; });
+  Object.keys(totals).forEach(function(email) {
+    if (byEmail[email]) return;
+    byEmail[email] = { name: totals[email].name, email: email, company: extractCo(email),
+      classification: userCats[email] || '', notes: userNotes[email] || '', liUrl: '', liTitle: '' };
+    allContacts.push(byEmail[email]);
+  });
+
+  allContacts.forEach(function(c) {
+    var t = totals[c.email];
+    if (!t) {
+      if (!c.manual) { c['keyword score'] = 0; c['email count'] = 0; }
+      return;
+    }
+    c['keyword score'] = t.score;
+    c['email count']   = t.count;
+    c['first contact'] = t.first;
+    c['last contact']  = t.last;
+    c['last subject']  = t.subject;
+  });
+}
+
+function assertSignedInAs(uid) {
+  if (!currentUser || currentUser.uid !== uid) throw new Error('Signed out during sync');
+}
+
+async function startBackgroundSync(fullRescan) {
   if (bgSyncing) return;
+  if (!currentUser || !dataLoaded) {
+    showToast('⚠ Your saved contacts have not loaded yet. Reload the page, then sync.');
+    return;
+  }
   bgSyncing = true;
+  var uid = currentUser.uid;
+  var myEmail = (currentUser.email || '').toLowerCase();
   showLearning(true, 'Connecting to Gmail…');
 
   try {
-    var token = await ensureGmailToken();
-    if (!token) {
-      showLearning(false);
-      showToast('⚠ Gmail access needed — try signing out and back in');
-      bgSyncing = false;
-      return;
+    // A token for another Google account would wipe this account's figures.
+    var profile = await gmailGet(GMAIL_API + '/profile', 5);
+    if (!profile || (profile.emailAddress || '').toLowerCase() !== myEmail) {
+      clearGmailToken();
+      throw new Error('Gmail is connected to a different account than the one signed in');
     }
 
-    var kwQuery = keywords.length > 0
-      ? keywords.map(function(kw) { return '"' + kw + '"'; }).join(' OR ')
-      : '';
+    var kws = keywords.slice();
+    var kwKey = JSON.stringify(kws);
 
-    var lastSyncDate = localStorage.getItem('gcrm_lastSyncDate') || '';
-    var isFirstSync  = !lastSyncDate;
-    var query = kwQuery;
-    if (!isFirstSync) {
-      query = (kwQuery ? kwQuery + ' ' : '') + 'after:' + lastSyncDate;
+    // 1. Which conversations mention each keyword (all of Gmail's history).
+    var found = {};
+    var queries = kws.length ? kws : [''];
+    for (var q = 0; q < queries.length; q++) {
+      showLearning(true, 'Searching Gmail (' + (q + 1) + '/' + queries.length + ')…');
+      var list = await listThreads(queries[q] ? '"' + queries[q].replace(/"/g, '') + '"' : '');
+      list.forEach(function(t) {
+        var f = found[t.id] || (found[t.id] = { historyId: String(t.historyId || ''), hits: [] });
+        if (queries[q]) f.hits.push(queries[q]);
+      });
     }
-    if (!query.trim()) query = 'in:all';
 
-    var contactMap = {};
-    allContacts.forEach(function(c) {
-      contactMap[c.email] = c;
-      if (isFirstSync) {
-        c['keyword score'] = 0;
-        c['email count']   = 0;
-      }
+    // 2. Read only conversations that are new or have changed.
+    var stored = await loadThreadRecords();
+    var ids = Object.keys(found);
+    var todo = ids.filter(function(id) {
+      var r = stored[id];
+      return fullRescan || !r || r.historyId !== found[id].historyId || r.kwKey !== kwKey
+        || JSON.stringify(r.hits) !== JSON.stringify(found[id].hits);
     });
 
-    var pageToken = null;
-    var totalScanned = 0;
-    var PAGE_SIZE = 500;
+    var pending = [];
+    var flush = async function() {
+      var writes = pending.map(function(x) {
+        return { ref: userDoc('threads', x.id), data: x.record,
+                 done: function() { stored[x.id] = x.record; } };
+      });
+      pending = [];
+      await commitWrites(writes);
+    };
 
-    showLearning(true, 'Scanning Gmail…');
+    for (var i = 0; i < todo.length; i += 5) {
+      assertSignedInAs(uid);
+      var results = await Promise.all(todo.slice(i, i + 5).map(async function(id) {
+        var thread = await gmailGet(GMAIL_API + '/threads/' + id + '?format=metadata'
+          + '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date', 40);
+        if (!thread) { delete found[id]; return null; }  // deleted meanwhile
+        var record = buildThreadRecord(thread, found[id].hits, kws, myEmail);
+        record.historyId = found[id].historyId || record.historyId;
+        return { id: id, record: record };
+      }));
+      pending = pending.concat(results.filter(Boolean));
+      if (pending.length >= 100) await flush();
+      showLearning(true, 'Reading conversations ' + Math.min(i + 5, todo.length) + ' / ' + todo.length);
+    }
+    assertSignedInAs(uid);
+    await flush();
 
-    do {
-      var url = 'https://gmail.googleapis.com/gmail/v1/users/me/threads'
-        + '?maxResults=' + PAGE_SIZE
-        + '&q=' + encodeURIComponent(query);
-      if (pageToken) url += '&pageToken=' + pageToken;
+    // 3. Drop records for conversations that no longer match.
+    var stale = Object.keys(stored).filter(function(id) { return !found[id]; });
+    await commitWrites(stale.map(function(id) {
+      return { ref: userDoc('threads', id), remove: true, done: function() { delete stored[id]; } };
+    }));
 
-      var listRes = await gFetch(url);
-      if (!listRes.ok) break;
-      var listData = await listRes.json();
-      var threads  = listData.threads || [];
-      pageToken    = listData.nextPageToken || null;
-
-      for (var i = 0; i < threads.length; i += 5) {
-        var chunk = threads.slice(i, i + 5);
-        var hasKwQuery = !!kwQuery;
-        var results = await Promise.all(
-          chunk.map(function(t) { return fetchThreadContacts(t.id, hasKwQuery); })
-        );
-
-        results.forEach(function(threadContacts) {
-          threadContacts.forEach(function(nc) {
-            if (contactMap[nc.email]) {
-              var ex = contactMap[nc.email];
-              ex['keyword score'] += nc['keyword score'];
-              ex['email count']   += nc['email count'];
-              if (nc['last contact'] > (ex['last contact'] || '')) {
-                ex['last contact'] = nc['last contact'];
-                ex['last subject'] = nc['last subject'];
-              }
-              if (nc['first contact'] < (ex['first contact'] || '9999')) {
-                ex['first contact'] = nc['first contact'];
-              }
-            } else {
-              contactMap[nc.email] = nc;
-              allContacts.push(nc);
-            }
-          });
-        });
-
-        totalScanned += chunk.length;
-        showLearning(true, 'Scanned ' + totalScanned + ' threads · ' + allContacts.length + ' contacts found');
-      }
-
-      if (totalScanned % 500 === 0 || !pageToken) renderAll();
-
-    } while (pageToken);
-
-    await saveAllToFirebase();
-    var now = new Date();
-    var nowStr = now.toLocaleDateString();
-    var gmailDateStr = now.getFullYear() + '/'
-      + String(now.getMonth()+1).padStart(2,'0') + '/'
-      + String(now.getDate()).padStart(2,'0');
-    localStorage.setItem('gcrm_lastSync', nowStr);
-    localStorage.setItem('gcrm_lastSyncDate', gmailDateStr);
-    document.getElementById('sSync').textContent = nowStr + (isFirstSync ? ' (full scan)' : ' (incremental)');
-    showLearning(false);
+    // 4. Rebuild contact figures and save the ones that changed.
+    assertSignedInAs(uid);
+    showLearning(true, 'Saving…');
+    applyThreadRecords(Object.keys(found).map(function(id) { return stored[id]; }).filter(Boolean));
     renderAll();
-    showToast('✓ Done — ' + allContacts.length + ' contacts from ' + totalScanned + ' threads');
+    await saveContacts(allContacts);
+
+    // Only now is the sync complete.
+    var nowStr = new Date().toLocaleDateString();
+    localStorage.setItem('gcrm_lastSync', nowStr);
+    document.getElementById('sSync').textContent = nowStr;
+    showToast('✓ Done — ' + allContacts.length + ' contacts from ' + Object.keys(found).length + ' threads');
 
     if (document.getElementById('toggleGContacts').checked) await syncToGoogleContacts();
 
   } catch(err) {
     console.error('Sync error:', err);
+    showToast('⚠ Sync stopped, nothing was marked as synced: ' + (err.message || 'unknown error'));
+    var state = document.getElementById('sSync');
+    state.textContent = 'Failed';
+  } finally {
     showLearning(false);
-    showToast('⚠ Sync error: ' + (err.message || 'unknown'));
-  }
-
-  bgSyncing = false;
-}
-
-async function fetchThreadContacts(threadId, hasKwQuery) {
-  try {
-    var res = await gFetch(
-      'https://gmail.googleapis.com/gmail/v1/users/me/threads/'
-      + threadId
-      + '?format=metadata'
-      + '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date'
-    );
-    if (!res.ok) return [];
-    var data    = await res.json();
-    var msgs    = data.messages || [];
-    var snippet = (data.snippet || '').toLowerCase();
-    var found   = {};
-
-    msgs.forEach(function(msg) {
-      var from    = getHdr(msg, 'From')    || '';
-      var subject = getHdr(msg, 'Subject') || '';
-      var date    = getHdr(msg, 'Date')    || '';
-
-      var emMatch = from.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/);
-      if (!emMatch) return;
-      var fromEmail = emMatch[0].toLowerCase();
-
-      // Build list of emails to score for this message:
-      // — incoming (FROM = someone else): score the sender
-      // — outgoing (FROM = you): score everyone in TO + CC
-      var toProcess = [];
-      if (currentUser && fromEmail === currentUser.email.toLowerCase()) {
-        var toStr  = getHdr(msg, 'To')  || '';
-        var ccStr  = getHdr(msg, 'Cc')  || '';
-        var allRec = toStr + ',' + ccStr;
-        var recEmails = allRec.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g) || [];
-        recEmails.forEach(function(e) {
-          toProcess.push({ email: e.toLowerCase(), raw: allRec });
-        });
-      } else {
-        toProcess.push({ email: fromEmail, raw: from });
-      }
-
-      toProcess.forEach(function(item) {
-        var email = item.email;
-        if (currentUser && email === currentUser.email.toLowerCase()) return;
-        if (isSpamEmail(email)) return;
-
-        var nameMatch = item.raw.match(new RegExp('"?([^"<,]+)"?\\s*<\\s*' + email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*>', 'i'));
-        var name = nameMatch ? nameMatch[1].trim() : email.split('@')[0];
-
-        var searchText = (subject + ' ' + snippet).toLowerCase();
-        var score = 0;
-        keywords.forEach(function(kw) {
-          var re = new RegExp(kw.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), 'gi');
-          var matches = searchText.match(re);
-          if (matches) {
-            score += matches.length;
-          } else if (hasKwQuery) {
-            score += 1; // keyword matched in body (Gmail confirmed it)
-          }
-        });
-
-        var d    = date ? new Date(date) : new Date();
-        var dStr = d.toISOString().slice(0, 10);
-
-        if (!found[email]) {
-          found[email] = {
-            name:             name,
-            email:            email,
-            company:          extractCo(email),
-            'keyword score':  score,
-            'email count':    1,
-            'first contact':  dStr,
-            'last contact':   dStr,
-            'last subject':   subject,
-            classification:   userCats[email]  || '',
-            notes:            userNotes[email] || '',
-            liUrl:            '',
-            liTitle:          '',
-          };
-        } else {
-          found[email]['keyword score'] += score;
-          found[email]['email count']   += 1;
-          if (dStr < found[email]['first contact']) found[email]['first contact'] = dStr;
-          if (dStr > found[email]['last contact'])  { found[email]['last contact'] = dStr; found[email]['last subject'] = subject; }
-        }
-      });
-    });
-
-    return Object.values(found);
-  } catch(e) {
-    return [];
+    bgSyncing = false;
   }
 }
 
@@ -1355,8 +1457,10 @@ function addNewContact(i, e) {
   var arr = window._gmailFoundArr || [];
   var c = arr[i];
   if (!c) return;
+  if (!dataLoaded) { showToast('⚠ Contacts have not loaded yet. Reload the page.'); return; }
   var already = allContacts.find(function(x) { return x.email === c.email; });
   if (!already) {
+    c.manual = true;  // keep its figures even if no keyword matches
     allContacts.push(c);
     saveContactToFirebase(c);
   }
@@ -1662,7 +1766,7 @@ async function saveContact() {
   activeContact.liUrl = liUrl;
   var master = allContacts.find(function(x) { return x.email === email; });
   if (master) { master.classification = selectedCat; master.notes = notes; master.liUrl = liUrl; }
-  await saveContactToFirebase(activeContact);
+  if (!await saveContactToFirebase(activeContact)) return;
   closeModal('contactModal');
   filterLocal();
   showToast('✓ Contact saved');
@@ -1691,9 +1795,9 @@ async function enrichLinkedIn() {
   liLink.href = liUrl; liLink.style.display = 'inline-flex';
   var master = allContacts.find(function(x) { return x.email === activeContact.email; });
   if (master) master.liUrl = liUrl;
-  await saveContactToFirebase(activeContact);
+  var saved = await saveContactToFirebase(activeContact);
   renderAll();
-  showToast('✓ LinkedIn URL saved');
+  if (saved) showToast('✓ LinkedIn URL saved');
 }
 
 // ════════════════════════════════════════════════════════════════════
