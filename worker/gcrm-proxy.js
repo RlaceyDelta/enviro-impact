@@ -1,17 +1,19 @@
 // GCRM — Cloudflare Worker: Anthropic API proxy
 //
 // Only signed-in GCRM users, calling from the GCRM site, can use it.
-// For local testing only, set the variable ALLOW_LOCALHOST to "true" to also
-// accept http://localhost pages. Leave it unset in production.
-// The Anthropic key is the encrypted Worker variable ANTHROPIC_KEY. Never put it in this file.
+// One file, no imports: it can be pasted into the Cloudflare dashboard editor.
 //
-// Optional variable ALLOWED_EMAILS (comma separated): if set, only these
-// signed-in addresses may use the relay.
+// Variables (Worker > Settings > Variables and Secrets):
+//   ANTHROPIC_KEY   secret, required. Never put the key in this file.
+//   ALLOWED_ORIGIN  required. The site address, e.g. https://www.enviro-impact.com
+//                   (several, comma separated, are allowed). Nothing works until it is set.
+//   ALLOWED_EMAILS  optional, comma separated: only these signed-in addresses may use the relay.
+//   ALLOW_LOCALHOST optional, local testing only: "true" also accepts http://localhost pages.
+//                   Leave it unset in production.
 
 const PROJECT_ID = 'gcrm-705ea';
 const ISSUER = 'https://securetoken.google.com/' + PROJECT_ID;
 const CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-const SITE_ORIGIN = 'https://www.enviro-impact.com';
 const MODEL = 'claude-haiku-4-5-20251001';
 const MAX_TOKENS = 2000;
 const MAX_MESSAGES = 40;
@@ -32,8 +34,12 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+function siteOrigins(env) {
+  return (env.ALLOWED_ORIGIN || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+}
+
 function isAllowedOrigin(origin, env) {
-  if (origin === SITE_ORIGIN) return true;
+  if (origin && siteOrigins(env).includes(origin)) return true;
   return env.ALLOW_LOCALHOST === 'true' && /^http:\/\/localhost(:\d+)?$/.test(origin || '');
 }
 
@@ -160,6 +166,10 @@ function cleanRequest(body) {
 export default {
   async fetch(request, env) {
     const origin = request.headers.get('Origin');
+    if (!siteOrigins(env).length) {
+      console.error('ALLOWED_ORIGIN is not set');
+      return reply(env, 500, { error: { message: 'The AI relay is not configured.' } }, origin);
+    }
     if (!isAllowedOrigin(origin, env)) {
       return reply(env, 403, { error: { message: 'This origin is not allowed.' } }, origin);
     }

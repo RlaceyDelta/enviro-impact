@@ -43,7 +43,7 @@ function call({ origin = SITE, auth = token(), body = GOOD, method = 'POST', env
   if (auth) headers.Authorization = 'Bearer ' + auth;
   return worker.fetch(new Request('https://relay.test/', {
     method, headers, body: method === 'POST' ? JSON.stringify(body) : undefined,
-  }), { ANTHROPIC_KEY: 'test-only', ...env });
+  }), { ANTHROPIC_KEY: 'test-only', ALLOWED_ORIGIN: SITE, ...env });
 }
 
 test('valid sign-in is forwarded with capped, filtered fields', async () => {
@@ -63,6 +63,18 @@ test('only the site is allowed; localhost only when switched on', async () => {
   assert.equal((await call({ origin: 'https://evil.example' })).status, 403);
   assert.equal((await call({ origin: null })).status, 403);
   assert.equal((await call({ method: 'OPTIONS' })).status, 204);
+});
+
+test('the allowed site comes from ALLOWED_ORIGIN, several may be listed, none set means refuse', async () => {
+  const other = 'https://www.new-launch.example';
+  assert.equal((await call({ origin: other, auth: token({ sub: 'u4' }) })).status, 403);
+  const env = { ALLOWED_ORIGIN: SITE + ' , ' + other + '/' };
+  assert.equal((await call({ origin: other, auth: token({ sub: 'u4' }), env })).status, 200);
+  assert.equal((await call({ origin: SITE, auth: token({ sub: 'u4' }), env })).status, 200);
+  assert.equal((await call({ origin: 'http://www.new-launch.example', env })).status, 403);
+  const none = await call({ env: { ALLOWED_ORIGIN: '' } });
+  assert.equal(none.status, 500);
+  assert.equal(none.headers.get('Access-Control-Allow-Origin'), null);
 });
 
 test('missing or wrong tokens are refused', async () => {

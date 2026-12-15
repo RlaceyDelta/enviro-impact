@@ -3,11 +3,21 @@
 <head>
 <meta charset="UTF-8">
 <script>
+// The ONE place that names the live address. To move to a new domain change only
+// this line, plus the CNAME file, the relay variable ALLOWED_ORIGIN and Google's
+// authorized origins.
+var PRODUCTION_SITE = 'https://www.enviro-impact.com';
+
 // One secure address only: Google refuses Gmail access from http or other addresses.
-if (/^(www\.)?enviro-impact\.com$/.test(location.hostname) &&
-    (location.protocol !== 'https:' || location.hostname !== 'www.enviro-impact.com')) {
-  location.replace('https://www.enviro-impact.com' + location.pathname + location.search + location.hash);
-}
+// Visits to the http or non-www form of that address are sent to it; localhost is left alone.
+(function() {
+  var live = new URL(PRODUCTION_SITE);
+  var bare = live.hostname.replace(/^www\./, '');
+  var onThisSite = location.hostname === bare || location.hostname === 'www.' + bare;
+  if (onThisSite && (location.protocol !== live.protocol || location.hostname !== live.hostname)) {
+    location.replace(PRODUCTION_SITE + location.pathname + location.search + location.hash);
+  }
+})();
 </script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>GCRM — Gmail Contact Intelligence</title>
