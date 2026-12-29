@@ -273,6 +273,17 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
 .btn-gmail:hover{background:var(--g700);}
 .gen-box{text-align:center;padding:36px 20px;}
 
+/* Compose */
+.cmp-list{max-height:140px;overflow-y:auto;margin-bottom:12px;}
+.cmp-to{font-size:13px;color:var(--ink);padding:2px 0;word-break:break-all;}
+.cmp-ask{font-size:15px;font-weight:700;color:var(--g800);margin-bottom:8px;}
+.cmp-preview{font-size:13px;background:var(--g50);border:1px solid var(--border);border-radius:8px;padding:8px 11px;margin-bottom:12px;word-break:break-word;}
+.cmp-body{white-space:pre-wrap;max-height:220px;overflow-y:auto;}
+.cmp-result{font-size:13px;padding:5px 0;word-break:break-word;}
+.cmp-result.good{color:var(--g600);font-weight:600;}
+.cmp-result.bad{color:#b91c1c;font-weight:600;}
+.cmp-result div{font-weight:400;font-size:12px;}
+
 /* Templates */
 .tpl-list{display:flex;flex-direction:column;gap:7px;margin-bottom:10px;}
 .tpl-item{display:flex;align-items:center;gap:8px;padding:9px 12px;background:var(--g50);border-radius:var(--r);border:1.5px solid var(--border);cursor:pointer;transition:all .15s;}
@@ -440,7 +451,7 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
           <button class="btn-sel-all" onclick="selectAllAiContacts()">Select All</button>
           <input type="text" id="aiEmailSubject" placeholder="Subject line…">
           <textarea id="aiEmailBody" placeholder="Email body (or ask AI to draft one above)…" style="flex:2;min-width:200px;padding:7px 11px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:'Outfit',sans-serif;outline:none;color:var(--ink);resize:vertical;min-height:60px;"></textarea>
-          <button class="btn-email-sel" onclick="emailSelectedContacts()">✉ Send to Selected</button>
+          <button class="btn-email-sel" onclick="emailSelectedContacts()">✉ Review &amp; send</button>
         </div>
       </div>
       <div class="ai-chat-input">
@@ -607,7 +618,7 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
         <textarea class="sig-area" id="sigArea" placeholder="Your Name&#10;Your Company&#10;you@example.com&#10;www.example.com&#10;City, Province&#10;T: (000) 000-0000"></textarea>
         <div style="display:flex;gap:8px;margin-top:6px;align-items:center">
           <button class="btn-copy" onclick="importSignatureFromGmail()" style="font-size:11px;padding:5px 12px">⟳ Import from Gmail</button>
-          <div class="sig-hint" style="margin-top:0">Auto-appended to all reconnect messages and templates.</div>
+          <div class="sig-hint" style="margin-top:0">Added to every email you write here.</div>
         </div>
       </div>
       <div class="settings-section">
@@ -669,6 +680,50 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
       <div style="display:flex;gap:8px;justify-content:flex-end">
         <button class="btn-cancel" onclick="closeModal('exportModal')">Close</button>
         <button class="btn-save" onclick="dlCSV()">↓ Download CSV</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- COMPOSE MODAL -->
+<div class="mo" id="composeModal">
+  <div class="mo-box" style="width:560px">
+    <div class="mo-hdr" style="padding:18px 22px">
+      <button class="mo-x" onclick="if(!composeBusy)closeModal('composeModal')">×</button>
+      <div class="mo-name" style="font-size:17px">Email</div>
+      <div class="mo-email">Nothing is sent until you press Confirm</div>
+    </div>
+    <div class="mo-body">
+      <div id="composeEdit">
+        <div class="sec-lbl">To (each person gets their own email)</div>
+        <div class="cmp-list" id="cmpRecipients"></div>
+        <div class="sec-lbl">Subject</div>
+        <input type="text" class="mini-inp" id="cmpSubject">
+        <div class="sec-lbl">Message</div>
+        <textarea class="notes-fld" id="cmpBody" style="min-height:220px"></textarea>
+        <div class="mini-actions">
+          <button class="btn-cancel" onclick="closeModal('composeModal')">Cancel</button>
+          <button class="btn-save" onclick="reviewCompose()">Review &amp; send</button>
+        </div>
+      </div>
+      <div id="composeConfirm" style="display:none">
+        <div class="cmp-ask" id="cnfCount"></div>
+        <div class="cmp-list" id="cnfRecipients"></div>
+        <div class="sec-lbl">Subject</div>
+        <div class="cmp-preview" id="cnfSubject"></div>
+        <div class="sec-lbl">Message</div>
+        <div class="cmp-preview cmp-body" id="cnfBody"></div>
+        <div class="mini-actions">
+          <button class="btn-cancel" onclick="if(!composeBusy)editCompose()">Back</button>
+          <button class="btn-save" id="cnfSend" onclick="confirmSend()">Confirm and send</button>
+        </div>
+      </div>
+      <div id="composeResult" style="display:none">
+        <div class="cmp-list" id="cmpResults"></div>
+        <div class="mini-actions">
+          <button class="btn-cancel" id="cmpRetry" onclick="retryCompose()">Try the failed ones again</button>
+          <button class="btn-save" onclick="closeModal('composeModal')">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -802,6 +857,7 @@ function storeGmailToken(token, seconds) {
 
 function clearGmailToken() {
   _gmailToken = null; _tokenExpiry = 0;
+  _sendToken = null; _sendExpiry = 0;
   sessionStorage.removeItem('gcrm_token');
   sessionStorage.removeItem('gcrm_token_exp');
 }
@@ -2471,10 +2527,6 @@ function renderReconnect(opts) {
   var box = document.getElementById('rcContent');
   window._rcOpts = opts;
   box.innerHTML = '<div class="rc-options">' + opts.map(function(opt, i) {
-    var gmailUrl = 'https://mail.google.com/mail/?view=cm&fs=1&to='
-      + encodeURIComponent(activeContact.email)
-      + '&su=' + encodeURIComponent(opt.subject||'')
-      + '&body=' + encodeURIComponent(opt.body||'');
     return '<div class="rc-card">'
       + '<div class="rc-lbl">' + esc(opt.label) + '</div>'
       + '<div style="font-size:12px;font-weight:600;color:var(--ink);margin-bottom:4px">Subject: ' + esc(opt.subject||'') + '</div>'
@@ -2482,7 +2534,6 @@ function renderReconnect(opts) {
       + '<div class="rc-actions">'
         + '<button class="btn-copy" onclick="copyMsg('+i+')">📋 Copy</button>'
         + '<button class="btn-gmail" onclick="sendReconnect('+i+')">✉ Send</button>'
-        + '<a href="'+gmailUrl+'" target="_blank"><button class="btn-copy">Open in Gmail ↗</button></a>'
       + '</div></div>';
   }).join('') + '</div>';
 }
@@ -2493,21 +2544,10 @@ function copyMsg(i) {
   navigator.clipboard.writeText(opt.body).then(function() { showToast('✓ Copied to clipboard'); });
 }
 
-async function sendReconnect(i) {
+function sendReconnect(i) {
   var opt = window._rcOpts[i];
   if (!opt || !activeContact) return;
-  var to      = activeContact.email;
-  var subject = opt.subject || '';
-  var body    = opt.body    || '';
-  if (!confirm('Send "' + subject + '" to ' + to + '?')) return;
-  showToast('⏳ Sending…');
-  var ok = await sendGmailMessage(to, subject, body);
-  if (ok) {
-    showToast('✓ Email sent to ' + to);
-    closeModal('contactModal');
-  } else {
-    showToast('⚠ Send failed — check Gmail access and try Sync Gmail');
-  }
+  openCompose([{ email: activeContact.email, name: activeContact.name }], opt.subject, opt.body);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -2539,14 +2579,12 @@ function delTpl(e,i){ e.stopPropagation(); templates.splice(i,1); saveSettingsDo
 function useTpl(i) {
   var t=templates[i]; if(!t||!activeContact) return;
   var c=activeContact;
-  var sig=signature;
   var body=t.body
     .replace(/\{name\}/g,c.name||'')
     .replace(/\{company\}/g,c.company||'')
     .replace(/\{topic\}/g,keywords[0]||'')
     .replace(/\{title\}/g,c.liTitle||'');
-  if(sig && !body.includes(sig)) body+='\n\n'+sig;
-  window.open('https://mail.google.com/mail/?view=cm&fs=1&to='+encodeURIComponent(c.email)+'&body='+encodeURIComponent(body),'_blank');
+  openCompose([{ email: c.email, name: c.name }], '', body);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -2880,7 +2918,7 @@ async function runAiCmd() {
         draftBody = draftBody.replace(subjMatch[0], '').trim();
       }
       document.getElementById('aiEmailBody').value = draftBody;
-      if (aiMatchedContacts.length > 0) showToast('Draft ready — review contacts and click Send');
+      if (aiMatchedContacts.length > 0) showToast('Draft ready — choose contacts, then Review & send');
     }
 
   } catch(e) {
@@ -2932,26 +2970,10 @@ function selectAllAiContacts() {
   renderAiContactList();
 }
 
-async function emailSelectedContacts() {
+function emailSelectedContacts() {
   var selected = aiMatchedContacts.filter(function(c) { return aiSelectedContacts[c.email]; });
-  if (!selected.length) { showToast('No contacts selected'); return; }
-  var subject = document.getElementById('aiEmailSubject').value.trim();
-  var body    = document.getElementById('aiEmailBody').value.trim();
-  if (!subject) { showToast('Add a subject line first'); return; }
-  if (!body)    { showToast('Add an email body, or ask AI to draft one'); return; }
-  if (!confirm('Send "' + subject + '" to ' + selected.length + ' contact(s)?\n\n' + selected.map(function(c){ return (c.name||c.email); }).join('\n'))) return;
-  showToast('⏳ Sending to ' + selected.length + ' contacts…');
-  var sent = 0, failed = 0;
-  for (var c of selected) {
-    var ok = await sendGmailMessage(c.email, subject, body);
-    if (ok) sent++; else failed++;
-  }
-  showToast(failed === 0 ? '✓ Sent to ' + sent + ' contact' + (sent > 1 ? 's' : '') : '⚠ Sent ' + sent + ', failed ' + failed);
-  if (failed === 0) {
-    document.getElementById('aiContactSelect').style.display = 'none';
-    document.getElementById('aiEmailSubject').value = '';
-    document.getElementById('aiEmailBody').value = '';
-  }
+  openCompose(selected, document.getElementById('aiEmailSubject').value.trim(),
+    document.getElementById('aiEmailBody').value.trim());
 }
 
 function clearAiChat() {
@@ -2962,43 +2984,197 @@ function clearAiChat() {
   document.getElementById('aiEmailBody').value = '';
 }
 
-// Send a single email via Gmail API
-async function sendGmailMessage(to, subject, body) {
-  try {
-    var token = await ensureGmailToken();
-    if (!token) { showToast('⚠ Gmail access needed — click Sync Gmail first'); return false; }
+// ════════════════════════════════════════════════════════════════════
+// SENDING
+// Every email is written in the box, reviewed, and sent only after Confirm.
+// Each recipient gets a separate email. The permission to send is asked for
+// the first time you confirm, on top of the permissions already given.
+// ════════════════════════════════════════════════════════════════════
 
-    // Build RFC 2822 email
-    var fromName  = (currentUser && currentUser.displayName) || '';
-    var fromEmail = (currentUser && currentUser.email) || '';
-    var from      = fromName ? fromName + ' <' + fromEmail + '>' : fromEmail;
-    var email = [
-      'From: ' + from,
-      'To: ' + to,
-      'Subject: ' + subject,
-      'Content-Type: text/plain; charset=utf-8',
-      'MIME-Version: 1.0',
-      '',
-      body
-    ].join('\r\n');
+var SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
+var _sendClient = null, _sendToken = null, _sendExpiry = 0, _sendResolve = null;
+var composeTo = [];   // [{email, name}]
+var composeBusy = false;
 
-    // Base64url encode
-    var encoded = btoa(unescape(encodeURIComponent(email)))
-      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-    var res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer ' + token,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ raw: encoded })
-    });
-    return res.ok;
-  } catch(e) {
-    console.error('Send error:', e);
-    return false;
+// Resolves to a token that may send, or to an explanation of why not.
+function ensureSendToken() {
+  if (_sendToken && Date.now() < _sendExpiry - 60000) return Promise.resolve({ token: _sendToken });
+  if (!window.google || !google.accounts || !google.accounts.oauth2) {
+    return Promise.resolve({ error: 'Google sign-in is still loading. Try again in a moment.' });
   }
+  var done = function(result) { var r = _sendResolve; _sendResolve = null; if (r) r(result); };
+  if (!_sendClient) {
+    _sendClient = google.accounts.oauth2.initTokenClient({
+      client_id: GOOGLE_CLIENT_ID,
+      scope: SEND_SCOPE,
+      include_granted_scopes: true,
+      login_hint: (currentUser && currentUser.email) || undefined,
+      callback: function(resp) {
+        if (resp.error || !resp.access_token || (resp.scope || '').indexOf(SEND_SCOPE) < 0) {
+          done({ error: 'Permission to send was not given. Nothing was sent.' });
+          return;
+        }
+        _sendToken = resp.access_token;
+        _sendExpiry = Date.now() + (Number(resp.expires_in) || 3500) * 1000;
+        done({ token: _sendToken });
+      },
+      error_callback: function(err) {
+        done({ error: err && err.type === 'popup_failed_to_open'
+          ? 'Your browser blocked the Google window. Allow pop-ups for this site and confirm again. Nothing was sent.'
+          : 'The Google window was closed. Nothing was sent.' });
+      }
+    });
+  }
+  return new Promise(function(resolve) {
+    _sendResolve = resolve;
+    try { _sendClient.requestAccessToken({ prompt: '' }); }
+    catch(e) { done({ error: 'Could not ask Google for permission to send.' }); }
+  });
+}
+
+function utf8Base64(text) {
+  var bytes = new TextEncoder().encode(text), binary = '';
+  for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+// A header with non-English characters is sent as RFC 2047 "encoded words",
+// split between characters so none is cut in half.
+function encodeHeader(text) {
+  text = String(text).replace(/[\r\n]+/g, ' ');
+  if (/^[\x20-\x7e]*$/.test(text) && text.length <= 900) return text;
+  var words = [], chunk = '';
+  Array.from(text).forEach(function(ch) {
+    if (new TextEncoder().encode(chunk + ch).length > 39) { words.push(chunk); chunk = ''; }
+    chunk += ch;
+  });
+  if (chunk) words.push(chunk);
+  return words.map(function(w) { return '=?UTF-8?B?' + utf8Base64(w) + '?='; }).join('\r\n ');
+}
+
+// An RFC 2822 message, base64url encoded for Gmail's "raw" field.
+// Gmail fills in From.
+function buildRawMessage(to, subject, body) {
+  if (!/^[^\s<>,;"@]+@[^\s<>,;"@]+$/.test(to)) throw new Error('Not a valid email address: ' + to);
+  var text = String(body).replace(/\r\n?|\n/g, '\r\n');
+  var message = [
+    'To: ' + to,
+    'Subject: ' + encodeHeader(subject),
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    utf8Base64(text).replace(/.{76}/g, '$&\r\n')
+  ].join('\r\n');
+  return btoa(message).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// One email to one person. Never retried: a retry could send it twice.
+async function sendOne(token, to, subject, body) {
+  var res;
+  try {
+    res = await fetch(GMAIL_API + '/messages/send', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw: buildRawMessage(to, subject, body) })
+    });
+  } catch(e) {
+    if (e.name === 'TypeError') return 'The connection dropped. Check your Gmail Sent folder before trying again.';
+    return e.message;
+  }
+  if (res.ok) return '';
+  if (res.status === 401 || res.status === 403) { _sendToken = null; }
+  var reason = '';
+  try { reason = (await res.json()).error.message; } catch(e) {}
+  return (reason || 'Gmail refused it') + ' (' + res.status + ')';
+}
+
+function showComposeStep(step) {
+  ['Edit', 'Confirm', 'Result'].forEach(function(s) {
+    document.getElementById('compose' + s).style.display = s === step ? 'block' : 'none';
+  });
+}
+
+function recipientList() {
+  return composeTo.map(function(r) {
+    return '<div class="cmp-to">' + esc(r.name ? r.name + ' <' + r.email + '>' : r.email) + '</div>';
+  }).join('');
+}
+
+// Opens the editable draft. Nothing is sent from here.
+function openCompose(recipients, subject, body) {
+  if (composeBusy) return;
+  composeTo = recipients.filter(function(r) { return r && r.email; });
+  if (!composeTo.length) { showToast('No contacts selected'); return; }
+  body = String(body || '').replace(/\*\*(.+?)\*\*/g, '$1');
+  if (signature && body.replace(/\s+/g, ' ').indexOf(signature.replace(/\s+/g, ' ').trim()) < 0) {
+    body = body.replace(/\s+$/, '') + '\n\n' + signature;
+  }
+  document.getElementById('cmpRecipients').innerHTML = recipientList();
+  document.getElementById('cmpSubject').value = subject || '';
+  document.getElementById('cmpBody').value = body;
+  showComposeStep('Edit');
+  openModal('composeModal');
+}
+
+function reviewCompose() {
+  var subject = document.getElementById('cmpSubject').value.trim();
+  var body = document.getElementById('cmpBody').value.trim();
+  if (!subject) { showToast('Add a subject line first'); return; }
+  if (!body) { showToast('Add some text first'); return; }
+  document.getElementById('cnfCount').textContent = composeTo.length === 1
+    ? 'Send this email?' : 'Send ' + composeTo.length + ' separate emails, one to each person?';
+  document.getElementById('cnfRecipients').innerHTML = recipientList();
+  document.getElementById('cnfSubject').textContent = subject;
+  document.getElementById('cnfBody').textContent = body;
+  showComposeStep('Confirm');
+}
+
+function editCompose() { showComposeStep('Edit'); }
+
+async function confirmSend() {
+  if (composeBusy) return;
+  if (isDemo) { showToast('Demo mode — nothing is sent'); return; }
+  composeBusy = true;
+  var button = document.getElementById('cnfSend');
+  button.disabled = true;
+  try {
+    var subject = document.getElementById('cnfSubject').textContent;
+    var body = document.getElementById('cnfBody').textContent;
+    // asked inside the click, so the browser allows Google's window
+    var access = await ensureSendToken();
+    if (access.error) { showToast(access.error); return; }
+    var results = [];
+    for (var i = 0; i < composeTo.length; i++) {
+      button.textContent = 'Sending ' + (i + 1) + ' of ' + composeTo.length + '…';
+      var problem = await sendOne(_sendToken || access.token, composeTo[i].email, subject, body);
+      results.push({ to: composeTo[i], problem: problem });
+    }
+    showSendResults(results);
+  } finally {
+    composeBusy = false;
+    button.disabled = false;
+    button.textContent = 'Confirm and send';
+  }
+}
+
+function showSendResults(results) {
+  var failed = results.filter(function(r) { return r.problem; });
+  var sent = results.length - failed.length;
+  document.getElementById('cmpResults').innerHTML = results.map(function(r) {
+    return '<div class="cmp-result ' + (r.problem ? 'bad' : 'good') + '">'
+      + (r.problem ? '✗ Not sent to ' : '✓ Sent to ') + esc(r.to.email)
+      + (r.problem ? '<div>' + esc(r.problem) + '</div>' : '') + '</div>';
+  }).join('');
+  document.getElementById('cmpRetry').style.display = failed.length ? 'inline-block' : 'none';
+  composeTo = failed.map(function(r) { return r.to; });  // what "try again" would send
+  showComposeStep('Result');
+  showToast(failed.length ? '⚠ Sent ' + sent + ', not sent ' + failed.length : '✓ Sent ' + sent + (sent === 1 ? ' email' : ' emails'));
+}
+
+function retryCompose() {
+  document.getElementById('cmpRecipients').innerHTML = recipientList();
+  showComposeStep('Edit');
 }
 
 // ── INIT ─────────────────────────────────────────────────────────────
