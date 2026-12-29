@@ -78,6 +78,10 @@ function fakeGmail(threads, me = ME) {
     const excluded = [...q.matchAll(/-category:(\w+)/g)].map(x => 'CATEGORY_' + x[1].toUpperCase());
     if (labels(m).some(l => excluded.includes(l))) return false;
     const text = q.replace(/-category:\w+/g, '').replace(/"/g, '').trim();
+    const people = [...text.matchAll(/(from|to|cc):(\S+)/g)];
+    if (people.length) {
+      return people.some(([, field, address]) => String(field === 'to' && m.to === undefined ? me : m[field] || '').includes(address));
+    }
     return !text || words(m.subject + ' ' + (m.body || '')).includes(words(text));
   };
   const page = (all, u, field) => {
