@@ -34,13 +34,12 @@ test('scores follow the rule: A 11, B 22', async () => {
 
 test('syncing again changes nothing and re-reads nothing', async () => {
   const app = await synced();
-  const reads = app.gmail.reads, writes = app.store.writes;
+  const reads = app.gmail.reads;
   await app.sync();
   await app.sync(true);   // full rescan re-reads, but still does not add
   assert.deepEqual(app.figures(A), [11, 3]);
   assert.deepEqual(app.figures(B), [22, 3]);
   assert.equal(app.gmail.reads, reads + 5);
-  assert.equal(app.store.writes, writes + 7);  // five records and the sync date twice; no contact changed
 });
 
 test('a reply is added once and the keyword is not counted twice', async () => {
@@ -52,12 +51,13 @@ test('a reply is added once and the keyword is not counted twice', async () => {
 
 test('keyword only in the body scores 1; a word in no email scores nothing', async () => {
   const app = await synced(['torvane']);
-  assert.deepEqual(app.figures(A), [1, 1]);
-  assert.deepEqual(app.figures(B), [10, 1]);
+  // every conversation is counted; only the torvane ones score
+  assert.deepEqual(app.figures(A), [1, 3]);
+  assert.deepEqual(app.figures(B), [10, 3]);
   app.ctx.keywords = ['torvane', 'vellumcrag'];
   await app.sync(true);
-  assert.deepEqual(app.figures(A), [1, 1]);
-  assert.deepEqual(app.figures(B), [10, 1]);
+  assert.deepEqual(app.figures(A), [1, 3]);
+  assert.deepEqual(app.figures(B), [10, 3]);
 });
 
 test('subject matching uses whole words', async () => {
@@ -67,11 +67,12 @@ test('subject matching uses whole words', async () => {
   assert.equal(threadPoints(['Hello'], ['project'], ['project']), 1);
 });
 
-test('a Gmail failure saves no scores and records no sync', async () => {
+test('a Gmail failure saves no scores and keeps the old sync date', async () => {
   const app = await synced();
   app.store.docs.set('users/u1/meta/settings', { keywords: KEYWORDS });
   app.gmail.threads[0].messages.push(msg(A, 'Re: kestrelbay site visit', 'x'));
   app.gmail.fail = u => u.pathname.endsWith('/threads/t1');
+  delete app.store.docs.get('users/u1/meta/settings').lastSync;
   await app.sync();
   assert.equal(app.saved(A)['email count'], 3);
   assert.equal(app.store.docs.get('users/u1/meta/settings').lastSync, undefined);

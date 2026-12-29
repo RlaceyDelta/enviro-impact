@@ -117,6 +117,11 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
 .hdr-primary{background:var(--g400);color:#fff;}
 .hdr-primary:hover{background:var(--g300);color:var(--g900);}
 
+/* Sync progress */
+.sync-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 20px;background:var(--g100);color:var(--g800);font-size:13px;font-weight:600;}
+.sync-track{flex:1;min-width:140px;height:8px;background:#fff;border-radius:100px;overflow:hidden;}
+.sync-fill{height:100%;width:0;background:var(--g500);transition:width .3s;}
+
 /* Search panel */
 .srch-panel{background:#fff;border-bottom:1px solid var(--border);padding:14px 20px;}
 .srch-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;}
@@ -417,6 +422,12 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
     <button class="hdr-btn hdr-ghost" onclick="openExport()">↓ Export</button>
     <button class="hdr-btn hdr-ghost" onclick="doSignOut()">Sign out</button>
   </header>
+
+  <div class="sync-bar" id="syncBar" style="display:none" role="status">
+    <span id="syncBarTxt"></span>
+    <div class="sync-track" id="syncBarTrack"><div class="sync-fill" id="syncBarFill"></div></div>
+    <button class="btn-gmail" id="syncBarBtn" onclick="requestGmailAndSync()">Continue sync</button>
+  </div>
 
   <div class="srch-panel">
     <!-- AI Chat -->
@@ -723,7 +734,6 @@ var currentUser   = null;
 var bgSyncing     = false;
 var dataLoaded    = false;  // saved contacts have loaded; nothing is saved before this
 var savedContacts = {};     // email → { id, data } as last read from or written to Firestore
-var threadCache   = null;   // threadId → stored conversation record
 
 // AI Chat state
 var aiChatHistory     = [];   // [{role:'user'|'assistant', content:'...'}]
@@ -771,7 +781,7 @@ function signIn() {
   fb.signInWithPopup(fb.auth, fb.provider)
     .then(function(result) {
       var cred = fb.GoogleAuthProvider.credentialFromResult(result);
-      if (cred && cred.accessToken) storeGmailToken(cred.accessToken, 3540);
+      if (cred && cred.accessToken) { storeGmailToken(cred.accessToken, 3540); maybeResume(); }
     })
     .catch(function(err) {
       if (err.code === 'auth/popup-blocked') {
@@ -956,7 +966,7 @@ async function getGmailTokenThenSync(fullRescan) {
   if (fullRescan) {
     if (!confirm('Rescan entire Gmail history from scratch. May take several minutes. Continue?')) return;
   }
-  showToast(fullRescan ? '↺ Full Rescan started…' : '⟳ Syncing new emails…');
+  showToast(fullRescan ? '↺ Full Rescan started…' : '⟳ Syncing…');
   startBackgroundSync(fullRescan);
 }
 
@@ -980,11 +990,12 @@ async function loadFromFirebase() {
   if (!currentUser) return;
   var fb  = window._firebase;
   var uid = currentUser.uid;
-  dataLoaded = false; savedContacts = {}; threadCache = null;
+  dataLoaded = false; savedContacts = {}; recordStore = null; syncState = null;
   try {
     showStateBox('loading', 'Loading your contacts…', 'Reading saved data');
     var settings = await fb.getDoc(userDoc('meta', 'settings'));
     var rows = await readContactRows();
+    var progress = await fb.getDoc(userDoc('meta', 'sync'));
     if (!currentUser || currentUser.uid !== uid) return;
     var loaded = [];
     rows.forEach(function(row) {
@@ -998,12 +1009,15 @@ async function loadFromFirebase() {
     dataLoaded = true;
     applySettings(settings.exists() ? settings.data() : {});
     if (!settings.exists()) await importBrowserSettings();
+    syncState = progress.exists() ? progress.data() : null;
+    showSyncState();
     if (loaded.length > 0) {
       renderAll();
       showToast('✓ ' + loaded.length + ' contacts loaded');
     } else {
       showStateBox('empty', 'No contacts yet', 'Click ⟳ Sync Gmail to start scanning');
     }
+    maybeResume();
   } catch(e) {
     console.error('Firebase load error:', e);
     showStateBox('error', 'Could not load your saved contacts',
@@ -1163,34 +1177,42 @@ async function saveContactToFirebase(contact) {
   }
 }
 
-async function loadThreadRecords() {
-  if (threadCache) return threadCache;
-  var snap = await window._firebase.getDocs(userCollection('threads'));
-  var records = {};
-  snap.forEach(function(d) { records[d.id] = d.data(); });
-  threadCache = records;
-  return records;
-}
-
 // ════════════════════════════════════════════════════════════════════
 // SECTION 3: GMAIL SYNC ENGINE
+// A full sync reads every conversation once and saves its place as it goes,
+// so it continues after the browser is closed. Later syncs ask Gmail only for
+// what changed (history.list).
 // ════════════════════════════════════════════════════════════════════
 
 var GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 var EMAIL_RE  = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
+var LIST_QUERY = '';          // which mail a full sync lists (Spam and Trash are never listed)
+var SYNC_WIDTH = 6;           // Gmail requests in flight at once
+var PAGE_SIZE  = 100;         // conversation records per database document
+var THREAD_HEADERS = ['From','To','Cc','Subject','Date']
+  .map(function(h) { return '&metadataHeaders=' + h; }).join('');
 
 function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
 
-// Stay under Gmail's per-user quota (6,000 units a minute).
-var _units = 2000, _unitsAt = Date.now();
+// Gmail allows a number of quota units per user per minute, which differs
+// between Google Cloud projects (Google publishes 6,000; some projects have
+// more). Start fast, slow down when Gmail says so, then speed up again.
+var GMAIL_RATE_MIN = 3000, GMAIL_RATE_MAX = 14000;  // units a minute
+var _rate = 12000, _units = 1000, _unitsAt = Date.now(), _slowedAt = 0;
 async function gmailPace(cost) {
   for (;;) {
     var now = Date.now();
-    _units = Math.min(2000, _units + (now - _unitsAt) * 0.09);
+    _units = Math.min(Math.max(cost, _rate / 12), _units + (now - _unitsAt) * _rate / 60000);
     _unitsAt = now;
     if (_units >= cost) { _units -= cost; return; }
-    await sleep(Math.ceil((cost - _units) / 0.09));
+    await sleep(Math.ceil((cost - _units) * 60000 / _rate));
   }
+}
+function gmailSlowDown() {
+  if (Date.now() - _slowedAt < 5000) return;  // one cut per burst of refusals
+  _slowedAt = Date.now();
+  _rate = Math.max(GMAIL_RATE_MIN, Math.round(_rate * 0.6));
+  _units = 0;
 }
 
 // GET from Gmail, waiting and retrying when throttled. Returns null for
@@ -1198,28 +1220,130 @@ async function gmailPace(cost) {
 async function gmailGet(url, cost) {
   for (var attempt = 0; ; attempt++) {
     await gmailPace(cost);
-    var res = await gFetch(url);
-    if (res.ok) return res.json();
-    if (res.status === 404) return null;
-    var retry = res.status === 429 || res.status >= 500;
-    if (res.status === 403) retry = /rateLimitExceeded/i.test(await res.text());
-    if (!retry || attempt >= 6) throw new Error('Gmail request failed (' + res.status + ')');
-    await sleep(Math.min(64000, 1000 * Math.pow(2, attempt)));
+    var res = null, retry = false;
+    try { res = await gFetch(url); }
+    catch(e) {
+      if (e.name !== 'TypeError' || attempt >= 6) throw e;  // TypeError: network dropped
+      retry = true;
+    }
+    if (res) {
+      if (res.ok) { _rate = Math.min(GMAIL_RATE_MAX, _rate + 4); return res.json(); }
+      if (res.status === 404) return null;
+      var throttled = res.status === 429;
+      if (res.status === 403) throttled = /rateLimitExceeded|concurrent/i.test(await res.text());
+      if (throttled) gmailSlowDown();
+      retry = throttled || res.status >= 500;
+      if (!retry || attempt >= 7) {
+        var err = new Error('Gmail request failed (' + res.status + ')');
+        err.status = res.status;
+        throw err;
+      }
+    }
+    await sleep(Math.min(64000, 1000 * Math.pow(2, attempt)) + Math.floor(Math.random() * 500));
   }
 }
 
-// IDs of every conversation matching a Gmail query, with their change number.
-async function listThreads(query) {
-  var out = [], pageToken = null;
+// Every page of a Gmail list request.
+async function listAll(path, field, query, cost) {
+  var out = [], pageToken = '';
   do {
-    var url = GMAIL_API + '/threads?maxResults=500' + (query ? '&q=' + encodeURIComponent(query) : '');
-    if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
-    var data = await gmailGet(url, 10);
-    if (!data) throw new Error('Gmail conversation list not available');
-    out = out.concat(data.threads || []);
-    pageToken = data.nextPageToken || null;
+    var data = await gmailGet(GMAIL_API + path + '?maxResults=500'
+      + (query ? '&q=' + encodeURIComponent(query) : '')
+      + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''), cost);
+    if (!data) throw new Error('Gmail list not available');
+    out = out.concat(data[field] || []);
+    pageToken = data.nextPageToken || '';
   } while (pageToken);
   return out;
+}
+
+// conversationId → the keywords Gmail finds anywhere in it.
+async function keywordHits(kws) {
+  var hits = {};
+  for (var i = 0; i < kws.length; i++) {
+    showLearning(true, 'Searching Gmail for keywords (' + (i + 1) + '/' + kws.length + ')…');
+    var list = await listAll('/threads', 'threads', '"' + kws[i].replace(/"/g, '') + '"', 10);
+    list.forEach(function(t) { (hits[t.id] || (hits[t.id] = [])).push(kws[i]); });
+  }
+  return hits;
+}
+
+// Conversations changed since a history id, or null when Gmail no longer
+// keeps history that old (then a full sync is needed).
+async function changedSince(historyId) {
+  var ids = {}, pageToken = '', latest = historyId;
+  var watched = /^(SPAM|TRASH|CATEGORY_PROMOTIONS|CATEGORY_SOCIAL)$/;
+  do {
+    var data = await gmailGet(GMAIL_API + '/history?maxResults=500&startHistoryId=' + encodeURIComponent(historyId)
+      + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''), 2);
+    if (!data) return null;
+    (data.history || []).forEach(function(h) {
+      (h.messagesAdded || []).concat(h.messagesDeleted || []).forEach(function(x) { ids[x.message.threadId] = true; });
+      // reading or starring a mail changes labels too; only these matter here
+      (h.labelsAdded || []).concat(h.labelsRemoved || []).forEach(function(x) {
+        if ((x.labelIds || []).some(function(l) { return watched.test(l); })) ids[x.message.threadId] = true;
+      });
+    });
+    latest = data.historyId || latest;
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+  return { ids: Object.keys(ids), historyId: String(latest) };
+}
+
+// ── CONVERSATION RECORDS ────────────────────────────────────────────
+// Stored 100 to a document (users/{uid}/threadpages), so a 5,000-conversation
+// mailbox costs about 50 database writes instead of 5,000.
+var recordStore = null;  // { pages: {n: {id: record}}, at: {id: n}, last: n, dirty: {n: true} }
+
+async function loadRecordStore() {
+  if (recordStore) return recordStore;
+  var store = { pages: {}, at: {}, last: 0, dirty: {} };
+  var snap = await window._firebase.getDocs(userCollection('threadpages'));
+  snap.forEach(function(d) {
+    var n = Number(d.id.slice(1));
+    store.pages[n] = JSON.parse(d.data().json);
+    Object.keys(store.pages[n]).forEach(function(id) { store.at[id] = n; });
+    store.last = Math.max(store.last, n);
+  });
+  recordStore = store;
+  return store;
+}
+
+function putRecord(id, record) {
+  var s = recordStore, n = s.at[id];
+  if (n === undefined) {
+    n = s.last;
+    if (!s.pages[n] || Object.keys(s.pages[n]).length >= PAGE_SIZE) { n = s.last + 1; s.last = n; s.pages[n] = {}; }
+    s.at[id] = n;
+  }
+  s.pages[n][id] = record;
+  s.dirty[n] = true;
+}
+
+function dropRecord(id) {
+  var s = recordStore, n = s.at[id];
+  if (n === undefined) return;
+  delete s.pages[n][id];
+  delete s.at[id];
+  s.dirty[n] = true;
+}
+
+async function flushRecords() {
+  var s = recordStore;
+  var changed = Object.keys(s.dirty);
+  await commitWrites(changed.map(function(n) {
+    var ref = userDoc('threadpages', 'p' + n);
+    var done = function() { delete s.dirty[n]; };
+    return Object.keys(s.pages[n]).length
+      ? { ref: ref, data: { json: JSON.stringify(s.pages[n]) }, done: done }
+      : { ref: ref, remove: true, done: done };
+  }));
+}
+
+async function clearRecords() {
+  await loadRecordStore();
+  Object.keys(recordStore.at).forEach(dropRecord);
+  await flushRecords();
 }
 
 // ── SCORING (Robert's rule) ─────────────────────────────────────────
@@ -1239,18 +1363,16 @@ function threadPoints(subjects, hits, kws) {
   return kws.reduce(function(total, kw) { return total + keywordPoints(words, hits, kw); }, 0);
 }
 
-// One record per conversation: who is in it and what it contributes.
-// Re-reading a conversation replaces its record, so nothing is counted twice.
-function buildThreadRecord(thread, hits, kws, myEmail) {
+// One record per conversation: who is in it. Re-reading a conversation
+// replaces its record, so nothing is counted twice.
+function buildThreadRecord(thread, myEmail) {
   var people = {};
-  var messageIds = [];
   var subjects = [];
 
   (thread.messages || []).forEach(function(msg) {
-    messageIds.push(msg.id);
     var from    = getHdr(msg, 'From')    || '';
     var subject = getHdr(msg, 'Subject') || '';
-    subjects.push(subject);
+    if (subjects.indexOf(subject) < 0) subjects.push(subject);
     var date    = new Date(getHdr(msg, 'Date') || NaN);
     if (isNaN(date)) date = new Date(Number(msg.internalDate) || Date.now());
     var day = date.toISOString().slice(0, 10);
@@ -1280,29 +1402,116 @@ function buildThreadRecord(thread, hits, kws, myEmail) {
     });
   });
 
-  return {
-    historyId: String(thread.historyId || ''),
-    kwKey: JSON.stringify(kws),
-    hits: hits,
-    messageIds: messageIds,
-    points: threadPoints(subjects, hits, kws),  // counted once for each person in the conversation
-    matched: kws.filter(function(kw) { return keywordPoints(subjects.map(plainWords), hits, kw) > 0; }),
-    contacts: Object.values(people)
-  };
+  return { subjects: subjects, people: Object.values(people) };
+}
+
+// Waits for all of `items` to be handled, at most `width` at a time.
+async function inParallel(items, width, work) {
+  var next = 0, failed = null;
+  async function lane() {
+    while (next < items.length && !failed) {
+      try { await work(items[next++]); }
+      catch(e) { failed = failed || e; }
+    }
+  }
+  var lanes = [];
+  for (var i = 0; i < width; i++) lanes.push(lane());
+  await Promise.all(lanes);
+  if (failed) throw failed;
+}
+
+// Reads one conversation. A conversation of one message costs half as much
+// when read as a message.
+async function fetchThread(id, messageIds) {
+  if (messageIds && messageIds.length === 1) {
+    var msg = await gmailGet(GMAIL_API + '/messages/' + messageIds[0] + '?format=metadata' + THREAD_HEADERS, 20);
+    return msg && { id: id, messages: [msg] };
+  }
+  return gmailGet(GMAIL_API + '/threads/' + id + '?format=metadata' + THREAD_HEADERS, 40);
+}
+
+// Reads conversations into records, saving every PAGE_SIZE of them.
+async function readThreads(uid, ids, messageIndex, myEmail, progress) {
+  for (var i = 0; i < ids.length; i += PAGE_SIZE) {
+    assertSignedInAs(uid);
+    var part = ids.slice(i, i + PAGE_SIZE);
+    try {
+      await inParallel(part, SYNC_WIDTH, async function(id) {
+        var thread = await fetchThread(id, messageIndex[id]);
+        assertSignedInAs(uid);
+        if (thread) putRecord(id, buildThreadRecord(thread, myEmail));
+        else dropRecord(id);  // deleted meanwhile
+        if (progress) progress();
+      });
+    } finally {
+      // keep what was read even if the rest of this part failed
+      if (currentUser && currentUser.uid === uid) await flushRecords();
+    }
+  }
+}
+
+// ── PROGRESS ────────────────────────────────────────────────────────
+// users/{uid}/meta/sync: { status:'running'|'done', pageToken, done, total,
+//   startHistoryId, historyId, completedAt }
+var syncState = null;
+
+async function saveSyncState(changes) {
+  syncState = Object.assign({}, syncState, changes);
+  await window._firebase.setDoc(userDoc('meta', 'sync'), syncState);
+}
+
+function count(n) { return Number(n || 0).toLocaleString('en-US'); }
+
+function showSyncBar(text, fraction, button) {
+  document.getElementById('syncBar').style.display = text ? 'flex' : 'none';
+  document.getElementById('syncBarTxt').textContent = text || '';
+  document.getElementById('syncBarTrack').style.display = fraction === null ? 'none' : 'block';
+  document.getElementById('syncBarFill').style.width = Math.round((fraction || 0) * 100) + '%';
+  document.getElementById('syncBarBtn').style.display = button ? 'inline-block' : 'none';
+}
+
+function showProgress(done, total, paused) {
+  showSyncBar((paused ? 'Sync paused at ' : 'Syncing: ') + count(done) + ' of ' + count(total) + ' conversations',
+    total ? Math.min(1, done / total) : 0, paused);
+}
+
+function showSyncState() {
+  if (!syncState) { showSyncBar('', null, false); return; }
+  if (syncState.status === 'done') {
+    showSyncBar('✓ Sync complete — ' + new Date(syncState.completedAt).toLocaleDateString('en-GB',
+      { day: 'numeric', month: 'long', year: 'numeric' }), null, false);
+  } else {
+    showProgress(syncState.done, syncState.total, true);
+  }
+}
+
+// Continue an unfinished sync without being asked, when Gmail is already connected.
+function maybeResume() {
+  if (!bgSyncing && dataLoaded && syncState && syncState.status === 'running' && hasGmailToken()) {
+    startBackgroundSync(false);
+  }
 }
 
 // Recalculates every contact's figures from the conversation records.
 // Contacts you typed notes or categories on are kept even with no mail.
-function applyThreadRecords(records) {
+function applyThreadRecords(hits, kws) {
   var totals = {};
-  records.forEach(function(rec) {
-    (rec.contacts || []).forEach(function(p) {
+  Object.keys(recordStore.at).forEach(function(id) {
+    var rec = recordStore.pages[recordStore.at[id]][id];
+    var words = rec.subjects.map(plainWords);
+    var points = 0, matched = [];
+    kws.forEach(function(kw) {
+      var n = keywordPoints(words, hits[id] || [], kw);
+      if (n) { points += n; matched.push(kw); }
+    });
+    rec.people.forEach(function(p) {
       var t = totals[p.email];
-      if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, first: p.first, last: p.last, subject: p.subject, matched: {} };
-      // records saved before 'matched' existed still have the Gmail hits
-      (rec.matched || rec.hits || []).forEach(function(kw) { t.matched[kw] = true; });
-      t.score += (rec.points || 0);
+      if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, threads: 0,
+                                      first: p.first, last: p.last, subject: p.subject, matched: {} };
+      matched.forEach(function(kw) { t.matched[kw] = true; });
+      t.score += points;
       t.count += p.count;
+      t.threads += 1;
       if (p.first < t.first) t.first = p.first;
       if (p.last >= t.last) { t.last = p.last; t.subject = p.subject; }
     });
@@ -1321,22 +1530,65 @@ function applyThreadRecords(records) {
     var t = totals[c.email];
     if (!t) {
       if (!c.manual) {
-        c['keyword score'] = 0; c['email count'] = 0;
+        c['keyword score'] = 0; c['email count'] = 0; c['conversation count'] = 0;
         if (c['matched keywords']) c['matched keywords'] = [];
       }
       return;
     }
     c['keyword score'] = t.score;
     c['email count']   = t.count;
+    c['conversation count'] = t.threads;
     c['first contact'] = t.first;
     c['last contact']  = t.last;
     c['last subject']  = t.subject;
     c['matched keywords'] = Object.keys(t.matched).sort();
   });
+  return totals;
 }
 
 function assertSignedInAs(uid) {
   if (!currentUser || currentUser.uid !== uid) throw new Error('Signed out during sync');
+}
+
+// The first pass over the whole mailbox. Picks up from the saved page.
+async function fullSync(uid, myEmail) {
+  showLearning(true, 'Counting your conversations…');
+  var messageIndex = {};
+  (await listAll('/messages', 'messages', LIST_QUERY, 5)).forEach(function(m) {
+    (messageIndex[m.threadId] || (messageIndex[m.threadId] = [])).push(m.id);
+  });
+  var total = Object.keys(messageIndex).length;
+  var done = Object.keys(recordStore.at).length;
+  assertSignedInAs(uid);
+  await saveSyncState({ total: total, done: done });
+  var progress = function() {
+    done++;
+    showProgress(done, Math.max(total, done), false);
+    showLearning(true, count(done) + ' / ' + count(Math.max(total, done)));
+  };
+  showProgress(done, total, false);
+
+  var pageToken = syncState.pageToken || '';
+  for (;;) {
+    var url = GMAIL_API + '/threads?maxResults=500' + (LIST_QUERY ? '&q=' + encodeURIComponent(LIST_QUERY) : '');
+    var page;
+    try {
+      page = await gmailGet(url + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''), 10);
+    } catch(e) {
+      // a saved page marker that Gmail no longer accepts: list from the top again
+      if (e.status !== 400 || !pageToken) throw e;
+      pageToken = '';
+      continue;
+    }
+    if (!page) throw new Error('Gmail conversation list not available');
+    var todo = (page.threads || []).map(function(t) { return t.id; })
+      .filter(function(id) { return recordStore.at[id] === undefined; });
+    await readThreads(uid, todo, messageIndex, myEmail, progress);
+    assertSignedInAs(uid);
+    pageToken = page.nextPageToken || '';
+    await saveSyncState({ pageToken: pageToken, done: done });
+    if (!pageToken) break;
+  }
 }
 
 async function startBackgroundSync(fullRescan) {
@@ -1352,94 +1604,103 @@ async function startBackgroundSync(fullRescan) {
 
   try {
     // A token for another Google account would wipe this account's figures.
-    var profile = await gmailGet(GMAIL_API + '/profile', 5);
+    var profile = await gmailGet(GMAIL_API + '/profile', 1);
     if (!profile || (profile.emailAddress || '').toLowerCase() !== myEmail) {
       clearGmailToken();
       throw new Error('Gmail is connected to a different account than the one signed in');
     }
+    await loadRecordStore();
+    assertSignedInAs(uid);
+    if (fullRescan) { await clearRecords(); syncState = null; }
 
     var kws = keywords.slice();
-    var kwKey = JSON.stringify(kws);
+    var hits = await keywordHits(kws);
 
-    // 1. Which conversations mention each keyword (all of Gmail's history).
-    var found = {};
-    var queries = kws.length ? kws : [''];
-    for (var q = 0; q < queries.length; q++) {
-      showLearning(true, 'Searching Gmail (' + (q + 1) + '/' + queries.length + ')…');
-      var list = await listThreads(queries[q] ? '"' + queries[q].replace(/"/g, '') + '"' : '');
-      list.forEach(function(t) {
-        var f = found[t.id] || (found[t.id] = { historyId: String(t.historyId || ''), hits: [] });
-        if (queries[q]) f.hits.push(queries[q]);
-      });
+    // A finished mailbox only needs what changed since last time.
+    if (syncState && syncState.status === 'done') {
+      showLearning(true, 'Checking for new mail…');
+      var changes = await changedSince(syncState.historyId);
+      if (changes) {
+        await readThreads(uid, changes.ids, {}, myEmail);
+        syncState.nextHistoryId = changes.historyId;
+      } else {
+        await clearRecords();
+        syncState = null;
+      }
     }
 
-    // 2. Read only conversations that are new or have changed.
-    var stored = await loadThreadRecords();
-    var ids = Object.keys(found);
-    var todo = ids.filter(function(id) {
-      var r = stored[id];
-      return fullRescan || !r || r.historyId !== found[id].historyId || r.kwKey !== kwKey
-        || JSON.stringify(r.hits) !== JSON.stringify(found[id].hits);
-    });
-
-    var pending = [];
-    var flush = async function() {
-      var writes = pending.map(function(x) {
-        return { ref: userDoc('threads', x.id), data: x.record,
-                 done: function() { stored[x.id] = x.record; } };
-      });
-      pending = [];
-      await commitWrites(writes);
-    };
-
-    for (var i = 0; i < todo.length; i += 5) {
-      assertSignedInAs(uid);
-      var results = await Promise.all(todo.slice(i, i + 5).map(async function(id) {
-        var thread = await gmailGet(GMAIL_API + '/threads/' + id + '?format=metadata'
-          + '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date', 40);
-        if (!thread) { delete found[id]; return null; }  // deleted meanwhile
-        var record = buildThreadRecord(thread, found[id].hits, kws, myEmail);
-        record.historyId = found[id].historyId || record.historyId;
-        return { id: id, record: record };
-      }));
-      pending = pending.concat(results.filter(Boolean));
-      if (pending.length >= 100) await flush();
-      showLearning(true, 'Reading conversations ' + Math.min(i + 5, todo.length) + ' / ' + todo.length);
+    if (!syncState || syncState.status !== 'done') {
+      for (var attempt = 0; ; attempt++) {
+        if (!syncState) {
+          syncState = { status: 'running', pageToken: '', done: 0, total: 0,
+                        startHistoryId: String(profile.historyId) };
+          await saveSyncState({});
+        }
+        await fullSync(uid, myEmail);
+        // Mail that arrived or changed while reading.
+        var since = await changedSince(syncState.startHistoryId);
+        if (since) {
+          await readThreads(uid, since.ids, {}, myEmail);
+          syncState.nextHistoryId = since.historyId;
+          break;
+        }
+        // Paused so long that Gmail forgot the starting point: read again.
+        if (attempt) throw new Error('Gmail history is not available. Try Full Rescan.');
+        await clearRecords();
+        syncState = null;
+      }
     }
-    assertSignedInAs(uid);
-    await flush();
 
-    // 3. Drop records for conversations that no longer match.
-    var stale = Object.keys(stored).filter(function(id) { return !found[id]; });
-    await commitWrites(stale.map(function(id) {
-      return { ref: userDoc('threads', id), remove: true, done: function() { delete stored[id]; } };
-    }));
-
-    // 4. Rebuild contact figures and save the ones that changed.
+    // Rebuild contact figures and save the ones that changed.
     assertSignedInAs(uid);
     showLearning(true, 'Saving…');
-    applyThreadRecords(Object.keys(found).map(function(id) { return stored[id]; }).filter(Boolean));
+    applyThreadRecords(hits, kws);
     renderAll();
     await saveContacts(allContacts);
 
     // Only now is the sync complete.
     var nowStr = new Date().toLocaleDateString();
     if (!await saveSettingsDoc({ lastSync: nowStr })) throw new Error('Could not record the sync date');
+    var historyId = syncState.nextHistoryId || syncState.historyId;
+    var finished = Object.keys(recordStore.at).length;
+    await saveSyncState({ status: 'done', historyId: historyId, done: finished, total: finished,
+      pageToken: '', completedAt: new Date().toISOString() });
     lastSync = nowStr;
     document.getElementById('sSync').textContent = nowStr;
-    showToast('✓ Done — ' + allContacts.length + ' contacts from ' + Object.keys(found).length + ' threads');
+    showSyncState();
+    showToast('✓ Sync complete — ' + count(allContacts.length) + ' contacts from ' + count(finished) + ' conversations');
+    await removeOldRecords();
 
     if (gcontactsOn) await syncToGoogleContacts();
 
   } catch(err) {
     console.error('Sync error:', err);
-    showToast('⚠ Sync stopped, nothing was marked as synced: ' + (err.message || 'unknown error'));
-    var state = document.getElementById('sSync');
-    state.textContent = 'Failed';
+    var paused = syncState && syncState.status === 'running';
+    if (currentUser && currentUser.uid === uid) {
+      if (paused) {
+        syncState.done = recordStore ? Object.keys(recordStore.at).length : syncState.done;
+        showSyncState();
+      }
+      showToast('⚠ Sync stopped' + (paused ? ' (your progress is saved; click Continue sync)' : ', nothing was marked as synced')
+        + ': ' + (err.message || 'unknown error'));
+      document.getElementById('sSync').textContent = paused ? 'Paused' : 'Failed';
+    }
   } finally {
     showLearning(false);
     bgSyncing = false;
   }
+}
+
+// Versions before this one kept one database document per conversation.
+async function removeOldRecords() {
+  if (syncState.oldRemoved) return;
+  try {
+    var writes = [];
+    var snap = await window._firebase.getDocs(userCollection('threads'));
+    snap.forEach(function(d) { writes.push({ ref: userDoc('threads', d.id), remove: true }); });
+    await commitWrites(writes);
+    await saveSyncState({ oldRemoved: true });
+  } catch(e) { console.warn('Old records not removed yet:', e); }
 }
 
 // ════════════════════════════════════════════════════════════════════
