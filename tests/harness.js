@@ -43,32 +43,87 @@ function fakeFirestore() {
   return db;
 }
 
-// threads: [{ id, messages: [{ from, to, subject, body }] }]
-function fakeGmail(threads) {
-  const gmail = { threads, fail: null, reads: 0 };
+// threads: [{ id, messages: [{ from, to, subject, cc, bcc, subject, body, date, labels, headers }] }]
+// The fake keeps a change log like Gmail's history: whenever a test edits a
+// conversation, the next request notices and records it.
+function fakeGmail(threads, me = ME) {
+  const gmail = { threads, fail: null, reads: 0, calls: [], pageSize: 500, historyFloor: 0, sent: [] };
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
-  const words = s => ' ' + s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
-  const history = t => String(t.messages.length);
-  gmail.fetch = async url => {
-    const u = new URL(url);
-    if (gmail.fail && gmail.fail(u)) return json({ error: {} }, 400);
-    if (u.pathname.endsWith('/profile')) return json({ emailAddress: ME });
-    const one = /\/threads\/([^/]+)$/.exec(u.pathname);
-    if (one) {
-      const t = gmail.threads.find(x => x.id === one[1]);
-      if (!t) return json({}, 404);
-      gmail.reads++;
-      return json({ id: t.id, historyId: history(t), messages: t.messages.map((m, i) => ({
-        id: t.id + '-' + i,
-        payload: { headers: [
-          { name: 'From', value: m.from }, { name: 'To', value: m.to || ME },
-          { name: 'Subject', value: m.subject }, { name: 'Date', value: m.date || 'Mon, 7 Dec 2026 10:00:00 +0000' },
-        ] },
-      })) });
+  const words = s => ' ' + String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+  let historyId = 100;
+  const seen = new Map(), changes = [];
+  const notice = () => {
+    const now = new Map(gmail.threads.map(t => [t.id, JSON.stringify(t.messages)]));
+    for (const id of new Set([...now.keys(), ...seen.keys()])) {
+      if (now.get(id) !== seen.get(id)) changes.push({ id: ++historyId, threadId: id });
     }
-    const q = (u.searchParams.get('q') || '').replace(/"/g, '');
-    const hit = t => !q || t.messages.some(m => words(m.subject + ' ' + (m.body || '')).includes(words(q)));
-    return json({ threads: gmail.threads.filter(hit).map(t => ({ id: t.id, historyId: history(t) })) });
+    seen.clear();
+    now.forEach((v, k) => seen.set(k, v));
+  };
+  notice();
+  const labels = m => m.labels || (String(m.from).includes(me) ? ['SENT'] : ['INBOX']);
+  const listed = m => !labels(m).some(l => l === 'SPAM' || l === 'TRASH');
+  const message = (t, m, i) => ({
+    id: t.id + '-' + i, threadId: t.id, labelIds: labels(m),
+    snippet: String(m.body || '').slice(0, 100),
+    internalDate: String(Date.parse(m.date || '2026-12-07T10:00:00Z')),
+    payload: { headers: [
+      ['From', m.from], ['To', m.to === undefined ? me : m.to], ['Cc', m.cc], ['Bcc', m.bcc],
+      ['Subject', m.subject], ['Date', m.date || 'Mon, 7 Dec 2026 10:00:00 +0000'],
+      ...Object.entries(m.headers || {}),
+    ].filter(h => h[1]).map(([name, value]) => ({ name, value })) },
+  });
+  // enough of Gmail's search: words or a quoted phrase, and -category: exclusions
+  const matches = (m, q) => {
+    const excluded = [...q.matchAll(/-category:(\w+)/g)].map(x => 'CATEGORY_' + x[1].toUpperCase());
+    if (labels(m).some(l => excluded.includes(l))) return false;
+    const text = q.replace(/-category:\w+/g, '').replace(/"/g, '').trim();
+    const people = [...text.matchAll(/(from|to|cc):(\S+)/g)];
+    if (people.length) {
+      return people.some(([, field, address]) => String(field === 'to' && m.to === undefined ? me : m[field] || '').includes(address));
+    }
+    return !text || words(m.subject + ' ' + (m.body || '')).includes(words(text));
+  };
+  const page = (all, u, field) => {
+    const from = Number(u.searchParams.get('pageToken') || 0);
+    const size = Math.min(gmail.pageSize, Number(u.searchParams.get('maxResults') || 100));
+    return json({ [field]: all.slice(from, from + size),
+      nextPageToken: from + size < all.length ? String(from + size) : undefined });
+  };
+  gmail.fetch = async (url, opts) => {
+    const u = new URL(url);
+    if (/\/(profile|history)$/.test(u.pathname)) notice();
+    gmail.calls.push(u.pathname.split('/users/me')[1] || u.pathname);
+    if (gmail.fail) {
+      const f = gmail.fail(u);
+      if (f) return json({ error: {} }, f === true ? 400 : f);
+    }
+    if (u.pathname.endsWith('/profile')) return json({ emailAddress: me, historyId: String(historyId) });
+    if (u.pathname.endsWith('/messages/send')) {
+      gmail.sent.push(Buffer.from(JSON.parse(opts.body).raw, 'base64url').toString('utf8'));
+      return json({ id: 'sent' + gmail.sent.length });
+    }
+    if (u.pathname.endsWith('/history')) {
+      const start = Number(u.searchParams.get('startHistoryId'));
+      if (start < gmail.historyFloor) return json({}, 404);
+      return json({ historyId: String(historyId), history: changes.filter(c => c.id > start)
+        .map(c => ({ id: String(c.id), messagesAdded: [{ message: { id: c.threadId + '-0', threadId: c.threadId } }] })) });
+    }
+    const one = /\/(threads|messages)\/([^/]+)$/.exec(u.pathname);
+    if (one) {
+      const [tid, i] = one[1] === 'messages' ? one[2].split(/-(?=\d+$)/) : [one[2]];
+      const t = gmail.threads.find(x => x.id === tid);
+      if (!t || (i !== undefined && !t.messages[i])) return json({}, 404);
+      gmail.reads++;
+      return json(i !== undefined ? message(t, t.messages[i], Number(i))
+        : { id: t.id, messages: t.messages.map((m, n) => message(t, m, n)) });
+    }
+    const q = u.searchParams.get('q') || '';
+    if (u.pathname.endsWith('/messages')) {
+      return page(gmail.threads.flatMap(t => t.messages.map((m, i) => ({ m, id: t.id + '-' + i, threadId: t.id })))
+        .filter(x => listed(x.m) && matches(x.m, q)).map(({ id, threadId }) => ({ id, threadId })), u, 'messages');
+    }
+    return page(gmail.threads.filter(t => t.messages.some(m => listed(m) && matches(m, q))).map(t => ({ id: t.id })), u, 'threads');
   };
   return gmail;
 }
@@ -85,6 +140,7 @@ function loadApp({ threads = [], store = fakeFirestore(), keywords } = {}) {
   };
   const toasts = [];
   const ctx = {
+    Blob, Response, Buffer,
     console: { log() {}, warn() {}, error() {} },
     location: { hostname: 'localhost', reload() {} },
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
@@ -99,6 +155,9 @@ function loadApp({ threads = [], store = fakeFirestore(), keywords } = {}) {
   ctx.window._firebase = store.fb;
   vm.createContext(ctx);
   vm.runInContext(script, ctx);
+  // no waiting in tests
+  ctx.gmailPace = async () => {};
+  ctx.sleep = async () => {};
   const user = { uid: 'u1', email: ME, displayName: 'Tester', getIdToken: async () => 'id-token' };
   store.fb.auth.currentUser = user;
   ctx.showToast = m => toasts.push(m);
@@ -109,7 +168,11 @@ function loadApp({ threads = [], store = fakeFirestore(), keywords } = {}) {
   if (keywords && !store.docs.has(settings)) store.docs.set(settings, { keywords });
   return {
     ctx, gmail, store, toasts, elements,
-    async load() { await ctx.loadFromFirebase(); },
+    // loading may continue an unfinished sync by itself; wait for that too
+    async load() {
+      await ctx.loadFromFirebase();
+      while (ctx.bgSyncing) await new Promise(setImmediate);
+    },
     async sync(full) { await ctx.startBackgroundSync(full); },
     contact: email => ctx.allContacts.find(c => c.email === email),
     figures(email) { const c = this.contact(email); return c ? [c['keyword score'], c['email count']] : null; },
