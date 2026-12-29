@@ -759,7 +759,8 @@ var lastSync  = '';
 
 var AVATAR_COLORS = ['#155c2c','#1e40af','#9a3412','#5b21b6','#075985','#92400e','#3730a3','#166534'];
 // Senders that are automated. Matched against the part before the @ only.
-var SPAM_ANYWHERE = ['noreply','no-reply','donotreply','mailer-daemon','postmaster','unsubscribe'];
+var SPAM_ANYWHERE = ['noreply','no-reply','no_reply','donotreply','do-not-reply','notifications','mailer-daemon',
+                     'postmaster','unsubscribe'];
 var SPAM_STARTS   = ['newsletter','bounce','notification','marketing','automated','announce'];
 var SPAM_EXACT    = ['alerts','support','reply','auto','billing','invoice','receipts',
                      'orders','feedback','survey','news','digest'];
@@ -1116,6 +1117,34 @@ async function saveContacts(list) {
   return writes.length;
 }
 
+// Stored contacts with no mail that counts (junk, newsletters, automated
+// senders). Anyone with notes, a category or a LinkedIn link stays, as does
+// anyone added by hand.
+async function removeJunkContacts(totals) {
+  if (!Object.keys(totals).length) return 0;  // nothing read: remove nothing
+  var junk = allContacts.filter(function(c) {
+    return !totals[c.email] && !c.manual && !String(c.notes || '').trim()
+      && !String(c.classification || '').trim() && !c.liUrl;
+  });
+  if (!junk.length) return 0;
+  var gone = {};
+  junk.forEach(function(c) { gone[c.email] = true; });
+  var stored = junk.filter(function(c) { return savedContacts[c.email]; });
+  if (stored.length) {
+    var version = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    cacheVersion = null;
+    localStorage.removeItem(cacheKey());
+    await commitWrites([{ ref: userDoc('meta', 'state'), data: { version: version } }].concat(stored.map(function(c) {
+      return { ref: userDoc('contacts', savedContacts[c.email].id), remove: true,
+               done: function() { delete savedContacts[c.email]; } };
+    })));
+    cacheVersion = version;
+    writeCache();
+  }
+  allContacts = allContacts.filter(function(c) { return !gone[c.email]; });
+  return junk.length;
+}
+
 function applySettings(d) {
   keywords    = Array.isArray(d.keywords)  ? d.keywords  : DEFAULT_KEYWORDS.slice();
   templates   = Array.isArray(d.templates) ? d.templates : [];
@@ -1186,10 +1215,11 @@ async function saveContactToFirebase(contact) {
 
 var GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 var EMAIL_RE  = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
-var LIST_QUERY = '';          // which mail a full sync lists (Spam and Trash are never listed)
+// which mail a full sync lists (Gmail never lists Spam and Trash)
+var LIST_QUERY = '-category:promotions -category:social';
 var SYNC_WIDTH = 6;           // Gmail requests in flight at once
 var PAGE_SIZE  = 100;         // conversation records per database document
-var THREAD_HEADERS = ['From','To','Cc','Bcc','Subject','Date']
+var THREAD_HEADERS = ['From','To','Cc','Bcc','Subject','Date','List-Unsubscribe','List-Id','Precedence']
   .map(function(h) { return '&metadataHeaders=' + h; }).join('');
 
 function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
@@ -1378,10 +1408,20 @@ function parseAddresses(header) {
   return out;
 }
 
+// Mailing lists, newsletters and Gmail's Promotions and Social tabs.
+function isBulkMessage(msg) {
+  var labels = msg.labelIds || [];
+  return labels.indexOf('CATEGORY_PROMOTIONS') >= 0 || labels.indexOf('CATEGORY_SOCIAL') >= 0
+    || !!getHdr(msg, 'List-Unsubscribe') || !!getHdr(msg, 'List-Id')
+    || /^\s*(bulk|list)\b/i.test(getHdr(msg, 'Precedence'));
+}
+
 // One record per conversation: who is in it. Re-reading a conversation
 // replaces its record, so nothing is counted twice.
 // Everyone on a message is a participant: From, To and Cc on mail you
 // received; To, Cc and Bcc on mail you sent.
+// Bulk mail is counted apart: it only matters for people you have written to,
+// which is known once every conversation has been read.
 function buildThreadRecord(thread, myEmail) {
   var people = {};
   var subjects = [];
@@ -1399,20 +1439,24 @@ function buildThreadRecord(thread, myEmail) {
 
     var mine = labels.indexOf('SENT') >= 0 || (from[0] && from[0].email === myEmail);
     if (mine && from[0]) myAddresses[from[0].email] = true;  // includes "send as" addresses
+    var bulk = !mine && isBulkMessage(msg);
     var others = parseAddresses(getHdr(msg, 'To')).concat(parseAddresses(getHdr(msg, 'Cc')));
     others = mine ? others.concat(parseAddresses(getHdr(msg, 'Bcc'))) : from.concat(others);
 
     var seen = {};
     others.forEach(function(a) {
       var email = a.email;
-      if (seen[email] || email === myEmail || (mine && from[0] && email === from[0].email) || isSpamEmail(email)) return;
+      if (seen[email] || email === myEmail || (mine && from[0] && email === from[0].email)) return;
       seen[email] = true;
       var p = people[email];
-      if (!p) p = people[email] = { email: email, name: a.name, count: 0, first: day, last: day, subject: subject };
+      if (!p) p = people[email] = { email: email, name: a.name };
       if (!p.name) p.name = a.name;
-      p.count += 1;
-      if (day < p.first) p.first = day;
-      if (day >= p.last) { p.last = day; p.subject = subject; }
+      if (mine) p.sent = 1;
+      var key = bulk ? 'bulk' : 'mail';
+      var m = p[key] || (p[key] = { count: 0, first: day, last: day, subject: subject });
+      m.count += 1;
+      if (day < m.first) m.first = day;
+      if (day >= m.last) { m.last = day; m.subject = subject; }
     });
   });
 
@@ -1511,10 +1555,11 @@ function email_name(c) { return String(c.email || '').split('@')[0]; }
 // Recalculates every contact's figures from the conversation records.
 // Contacts you typed notes or categories on are kept even with no mail.
 function applyThreadRecords(hits, kws) {
-  var totals = {}, mine = {};
+  var totals = {}, mine = {}, sentTo = {};
   var records = Object.keys(recordStore.at).map(function(id) {
     var rec = recordStore.pages[recordStore.at[id]][id];
     (rec.me || []).forEach(function(email) { mine[email] = true; });
+    rec.people.forEach(function(p) { if (p.sent) sentTo[p.email] = true; });
     return [id, rec];
   });
   records.forEach(function(entry) {
@@ -1527,16 +1572,23 @@ function applyThreadRecords(hits, kws) {
     });
     rec.people.forEach(function(p) {
       if (mine[p.email]) return;  // your own other addresses are not contacts
+      // Anyone you have written to is a real person, whatever else matches.
+      var real = sentTo[p.email];
+      if (!real && isSpamEmail(p.email)) return;
+      var parts = (real ? [p.mail, p.bulk] : [p.mail]).filter(Boolean);
+      if (!parts.length) return;
       var t = totals[p.email];
       if (!t) t = totals[p.email] = { name: '', score: 0, count: 0, threads: 0,
-                                      first: p.first, last: p.last, subject: p.subject, matched: {} };
+                                      first: parts[0].first, last: parts[0].last, subject: parts[0].subject, matched: {} };
       if (!t.name) t.name = p.name;
       matched.forEach(function(kw) { t.matched[kw] = true; });
       t.score += points;
-      t.count += p.count;
       t.threads += 1;
-      if (p.first < t.first) t.first = p.first;
-      if (p.last >= t.last) { t.last = p.last; t.subject = p.subject; }
+      parts.forEach(function(m) {
+        t.count += m.count;
+        if (m.first < t.first) t.first = m.first;
+        if (m.last >= t.last) { t.last = m.last; t.subject = m.subject; }
+      });
     });
   });
 
@@ -1678,7 +1730,7 @@ async function startBackgroundSync(fullRescan) {
     // Rebuild contact figures and save the ones that changed.
     assertSignedInAs(uid);
     showLearning(true, 'Saving…');
-    applyThreadRecords(hits, kws);
+    var removed = await removeJunkContacts(applyThreadRecords(hits, kws));
     renderAll();
     await saveContacts(allContacts);
 
@@ -1692,7 +1744,8 @@ async function startBackgroundSync(fullRescan) {
     lastSync = nowStr;
     document.getElementById('sSync').textContent = nowStr;
     showSyncState();
-    showToast('✓ Sync complete — ' + count(allContacts.length) + ' contacts from ' + count(finished) + ' conversations');
+    showToast('✓ Sync complete — ' + count(allContacts.length) + ' contacts from ' + count(finished) + ' conversations'
+      + (removed ? '. Removed ' + count(removed) + ' automated or junk senders' : ''));
     await removeOldRecords();
 
     if (gcontactsOn) await syncToGoogleContacts();
@@ -1769,7 +1822,7 @@ async function doGmailSearch(q) {
       details = details.concat(await Promise.all(top.slice(i, i + 5).map(async function(t) {
         var tr = await gFetch(
           'https://gmail.googleapis.com/gmail/v1/users/me/threads/' + t.id
-          + '?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date'
+          + '?format=metadata' + THREAD_HEADERS
         );
         return tr.ok ? tr.json() : null;
       })));
@@ -1788,11 +1841,10 @@ async function doGmailSearch(q) {
         ems.forEach(function(em) {
           em = em.toLowerCase();
           if (currentUser && em === currentUser.email.toLowerCase()) return;
-          if (isSpamEmail(em)) return;
           if (existingEmails[em]) {
             // Existing CRM contact — count as a Gmail hit
             gmailHits[em] = (gmailHits[em] || 0) + 1;
-          } else {
+          } else if (!isSpamEmail(em) && !isBulkMessage(msg)) {
             // New contact not in CRM
             if (!newFound[em]) {
               var nameM = from.match(/^"?([^"<]+)"?\s*</);
