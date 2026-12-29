@@ -1189,7 +1189,7 @@ var EMAIL_RE  = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
 var LIST_QUERY = '';          // which mail a full sync lists (Spam and Trash are never listed)
 var SYNC_WIDTH = 6;           // Gmail requests in flight at once
 var PAGE_SIZE  = 100;         // conversation records per database document
-var THREAD_HEADERS = ['From','To','Cc','Subject','Date']
+var THREAD_HEADERS = ['From','To','Cc','Bcc','Subject','Date']
   .map(function(h) { return '&metadataHeaders=' + h; }).join('');
 
 function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
@@ -1363,46 +1363,60 @@ function threadPoints(subjects, hits, kws) {
   return kws.reduce(function(total, kw) { return total + keywordPoints(words, hits, kw); }, 0);
 }
 
+// "Jane Doe" <jane@x.com>, "Doe, John" <john@x.com>, plain@x.com
+function parseAddresses(header) {
+  var parts = String(header || '').match(/(?:"(?:\\.|[^"\\])*"|<[^>]*>|[^,;"<])+/g) || [];
+  var out = [];
+  parts.forEach(function(part) {
+    var angle = part.match(/<\s*([^<>]+?)\s*>/);
+    var found = (angle ? angle[1] : part).match(EMAIL_RE);
+    if (!found) return;
+    var name = angle ? part.slice(0, angle.index).trim().replace(/^"|"$/g, '').replace(/\\(.)/g, '$1').trim() : '';
+    if (name.indexOf('@') >= 0) name = '';
+    out.push({ email: found[0].toLowerCase(), name: name });
+  });
+  return out;
+}
+
 // One record per conversation: who is in it. Re-reading a conversation
 // replaces its record, so nothing is counted twice.
+// Everyone on a message is a participant: From, To and Cc on mail you
+// received; To, Cc and Bcc on mail you sent.
 function buildThreadRecord(thread, myEmail) {
   var people = {};
   var subjects = [];
+  var myAddresses = {};
 
   (thread.messages || []).forEach(function(msg) {
-    var from    = getHdr(msg, 'From')    || '';
+    var labels = msg.labelIds || [];
+    if (['DRAFT','CHAT','SPAM','TRASH'].some(function(l) { return labels.indexOf(l) >= 0; })) return;
+    var from    = parseAddresses(getHdr(msg, 'From'));
     var subject = getHdr(msg, 'Subject') || '';
     if (subjects.indexOf(subject) < 0) subjects.push(subject);
-    var date    = new Date(getHdr(msg, 'Date') || NaN);
-    if (isNaN(date)) date = new Date(Number(msg.internalDate) || Date.now());
+    var date    = new Date(Number(msg.internalDate) || getHdr(msg, 'Date') || NaN);
+    if (isNaN(date)) date = new Date();
     var day = date.toISOString().slice(0, 10);
-    var fromMatch = from.match(EMAIL_RE);
-    if (!fromMatch) return;
 
-    // Incoming mail counts for the sender; your own mail counts for To and Cc.
-    var raw = from;
-    var addresses = [fromMatch[0]];
-    if (fromMatch[0].toLowerCase() === myEmail) {
-      raw = (getHdr(msg, 'To') || '') + ',' + (getHdr(msg, 'Cc') || '');
-      addresses = raw.match(EMAIL_RE) || [];
-    }
+    var mine = labels.indexOf('SENT') >= 0 || (from[0] && from[0].email === myEmail);
+    if (mine && from[0]) myAddresses[from[0].email] = true;  // includes "send as" addresses
+    var others = parseAddresses(getHdr(msg, 'To')).concat(parseAddresses(getHdr(msg, 'Cc')));
+    others = mine ? others.concat(parseAddresses(getHdr(msg, 'Bcc'))) : from.concat(others);
 
     var seen = {};
-    addresses.forEach(function(a) {
-      var email = a.toLowerCase();
-      if (seen[email] || email === myEmail || isSpamEmail(email)) return;
+    others.forEach(function(a) {
+      var email = a.email;
+      if (seen[email] || email === myEmail || (mine && from[0] && email === from[0].email) || isSpamEmail(email)) return;
       seen[email] = true;
-      var nameMatch = raw.match(new RegExp('"?([^"<,]+)"?\\s*<\\s*' + email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*>', 'i'));
       var p = people[email];
-      if (!p) p = people[email] = { email: email, name: nameMatch ? nameMatch[1].trim() : email.split('@')[0],
-                                    count: 0, first: day, last: day, subject: subject };
+      if (!p) p = people[email] = { email: email, name: a.name, count: 0, first: day, last: day, subject: subject };
+      if (!p.name) p.name = a.name;
       p.count += 1;
       if (day < p.first) p.first = day;
       if (day >= p.last) { p.last = day; p.subject = subject; }
     });
   });
 
-  return { subjects: subjects, people: Object.values(people) };
+  return { subjects: subjects, people: Object.values(people), me: Object.keys(myAddresses) };
 }
 
 // Waits for all of `items` to be handled, at most `width` at a time.
@@ -1492,12 +1506,19 @@ function maybeResume() {
   }
 }
 
+function email_name(c) { return String(c.email || '').split('@')[0]; }
+
 // Recalculates every contact's figures from the conversation records.
 // Contacts you typed notes or categories on are kept even with no mail.
 function applyThreadRecords(hits, kws) {
-  var totals = {};
-  Object.keys(recordStore.at).forEach(function(id) {
+  var totals = {}, mine = {};
+  var records = Object.keys(recordStore.at).map(function(id) {
     var rec = recordStore.pages[recordStore.at[id]][id];
+    (rec.me || []).forEach(function(email) { mine[email] = true; });
+    return [id, rec];
+  });
+  records.forEach(function(entry) {
+    var id = entry[0], rec = entry[1];
     var words = rec.subjects.map(plainWords);
     var points = 0, matched = [];
     kws.forEach(function(kw) {
@@ -1505,9 +1526,11 @@ function applyThreadRecords(hits, kws) {
       if (n) { points += n; matched.push(kw); }
     });
     rec.people.forEach(function(p) {
+      if (mine[p.email]) return;  // your own other addresses are not contacts
       var t = totals[p.email];
-      if (!t) t = totals[p.email] = { name: p.name, score: 0, count: 0, threads: 0,
+      if (!t) t = totals[p.email] = { name: '', score: 0, count: 0, threads: 0,
                                       first: p.first, last: p.last, subject: p.subject, matched: {} };
+      if (!t.name) t.name = p.name;
       matched.forEach(function(kw) { t.matched[kw] = true; });
       t.score += points;
       t.count += p.count;
@@ -1521,7 +1544,7 @@ function applyThreadRecords(hits, kws) {
   allContacts.forEach(function(c) { byEmail[c.email] = c; });
   Object.keys(totals).forEach(function(email) {
     if (byEmail[email]) return;
-    byEmail[email] = { name: totals[email].name, email: email, company: extractCo(email),
+    byEmail[email] = { name: totals[email].name || email.split('@')[0], email: email, company: extractCo(email),
       classification: '', notes: '', liUrl: '', liTitle: '' };
     allContacts.push(byEmail[email]);
   });
@@ -1535,6 +1558,7 @@ function applyThreadRecords(hits, kws) {
       }
       return;
     }
+    if (t.name && c.name === email_name(c)) c.name = t.name;
     c['keyword score'] = t.score;
     c['email count']   = t.count;
     c['conversation count'] = t.threads;
@@ -2171,7 +2195,8 @@ function renderContacts() {
       + '</div>'
       + scoreHtml
       + '<div class="c-meta">'
-        + '<div class="c-emails">' + count + ' emails</div>'
+        + '<div class="c-emails">' + count + (count === 1 ? ' email' : ' emails') + '</div>'
+        + (c['conversation count'] ? '<div class="c-date">' + Number(c['conversation count']) + ' conversation' + (c['conversation count'] === 1 ? '' : 's') + '</div>' : '')
         + '<div class="c-date">' + (last ? esc(String(last).slice(0,10)) : '—') + '</div>'
         + (aLbl ? '<div class="act-ind"><div class="pulse ' + pCls + '"></div>' + aLbl + '</div>' : '')
       + '</div>'
@@ -2634,9 +2659,9 @@ function csvCell(v) {
   return '"' + s.replace(/"/g,'""') + '"';
 }
 function openExport() {
-  var h=['Name','Email','Company','Keyword Score','Email Count','First Contact','Last Contact','Category','Notes','LinkedIn'];
+  var h=['Name','Email','Company','Keyword Score','Email Count','Conversations','First Contact','Last Contact','Category','Notes','LinkedIn'];
   var rows=filtered.map(function(c){
-    return [c.name,c.email,c.company||'',c['keyword score']||0,c['email count']||0,
+    return [c.name,c.email,c.company||'',c['keyword score']||0,c['email count']||0,c['conversation count']||0,
             c['first contact']||'',c['last contact']||'',c.classification||'',c.notes||'',c.liUrl||'']
       .map(csvCell).join(',');
   });
