@@ -504,7 +504,7 @@ body{font-family:'Outfit',sans-serif;background:var(--cream);color:var(--ink);mi
     <div class="st"><div class="st-v" id="sShowing">—</div><div class="st-l">Showing</div></div>
     <div class="st"><div class="st-v" id="sActive">—</div><div class="st-l">Active 90d</div></div>
     <div class="st"><div class="st-v" id="sTop">—</div><div class="st-l">Top Score</div></div>
-    <div class="st"><div class="st-v" id="sAvg">—</div><div class="st-l">Avg Score</div></div>
+    <div class="st"><div class="st-v" id="sAvg">—</div><div class="st-l" title="Average over contacts that have a score">Avg Score</div></div>
     <div class="st"><div class="st-v" id="sSync">—</div><div class="st-l">Last Sync</div></div>
   </div>
 
@@ -2324,14 +2324,17 @@ function updateStats() {
   var now    = new Date();
   var ninety = new Date(now - 90 * 864e5);
   var active = allContacts.filter(function(c) { return c['last contact'] && new Date(c['last contact']) > ninety; }).length;
-  var scores = allContacts.map(function(c) { return parseInt(c['keyword score']||0); });
+  var scores = allContacts.filter(function(c) { return (c.classification || '') !== 'Exclude'; })
+    .map(function(c) { return Number(c['keyword score']) || 0; });
   var top    = scores.length ? Math.max.apply(null, scores) : 0;
-  var avg    = scores.length ? Math.round(scores.reduce(function(a,b){return a+b;},0)/scores.length) : 0;
+  // averaged over contacts that scored: the many with no keyword would bury it
+  var scored = scores.filter(function(n) { return n > 0; });
+  var avg    = scored.length ? Math.round(scored.reduce(function(a,b){return a+b;},0) / scored.length * 10) / 10 : 0;
   document.getElementById('sTotal').textContent   = allContacts.length || '—';
   document.getElementById('sShowing').textContent = filtered.length    || '—';
   document.getElementById('sActive').textContent  = active             || '—';
   document.getElementById('sTop').textContent     = top                || '—';
-  document.getElementById('sAvg').textContent     = avg                || '—';
+  document.getElementById('sAvg').textContent     = allContacts.length ? avg : '—';
 }
 
 function showStateBox(type, ttl, sub) {
