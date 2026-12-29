@@ -15,3 +15,9 @@ test('average score is shown, over the contacts that have one', () => {
   app.ctx.updateStats();
   assert.equal(app.elements.sAvg.textContent, 0);
 });
+
+test('small screens keep score, counts and every header button', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.doesNotMatch(html, /\.c-meta,\.c-score\{display:none/);
+  assert.match(html, /\.hdr\{height:auto;flex-wrap:wrap/);
+});
