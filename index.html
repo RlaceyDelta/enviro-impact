@@ -1484,7 +1484,7 @@ function threadPoints(subjects, hits, kws) {
   return kws.reduce(function(total, kw) { return total + keywordPoints(words, hits, kw); }, 0);
 }
 
-// "Jane Doe" <jane@x.com>, "Doe, John" <john@x.com>, plain@x.com
+// "Jane Doe" <jane@example.com>, "Doe, John" <john@example.com>, plain@example.com
 function parseAddresses(header) {
   var parts = String(header || '').match(/(?:"(?:\\.|[^"\\])*"|<[^>]*>|[^,;"<])+/g) || [];
   var out = [];
