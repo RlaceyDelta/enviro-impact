@@ -108,3 +108,12 @@ test('a page left open picks up a sync done elsewhere instead of overwriting it'
   assert.ok(first.contact('late@example.com'));
   assert.equal(Object.keys(first.ctx.recordStore.at).length, 61);
 });
+
+test('missing records mean a full read, not removed contacts', async () => {
+  const app = await start(60);
+  await app.sync();
+  for (const key of app.store.docs.keys()) if (key.includes('/threadpages/')) app.store.docs.delete(key);
+  app.ctx.recordStore = null;
+  await app.sync();
+  assert.equal(app.ctx.allContacts.length, 40);
+});

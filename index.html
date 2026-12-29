@@ -1806,6 +1806,11 @@ async function startBackgroundSync(fullRescan) {
     var kws = keywords.slice();
     var hits = await keywordHits(kws);
 
+    // Records that have gone missing cannot be topped up: read everything again.
+    if (syncState && syncState.status === 'done' && syncState.done && !Object.keys(recordStore.at).length) {
+      await restartSync(profile.historyId);
+    }
+
     // A finished mailbox only needs what changed since last time.
     if (syncState && syncState.status === 'done') {
       showLearning(true, 'Checking for new mail…');
