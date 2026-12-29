@@ -2562,6 +2562,10 @@ async function generateReconnect() {
 
 function renderReconnect(opts) {
   var box = document.getElementById('rcContent');
+  opts.forEach(function(o) {
+    o.subject = String(o.subject || '').replace(/\*\*/g, '');
+    o.body = String(o.body || '').replace(/\*\*/g, '');
+  });
   window._rcOpts = opts;
   box.innerHTML = '<div class="rc-options">' + opts.map(function(opt, i) {
     return '<div class="rc-card">'
@@ -2868,6 +2872,14 @@ function showToast(msg){
 // AI CHAT
 // ════════════════════════════════════════════════════════════════════
 
+// Text is escaped first; then **bold** and # headings become bold.
+function formatAnswer(text) {
+  return esc(text)
+    .replace(/^#{1,6}\s+(.+)$/gm, '<strong>$1</strong>')
+    .replace(/\*\*([^\n]+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\n/g, '<br>');
+}
+
 function renderChatHistory() {
   var box = document.getElementById('aiChatMsgs');
   if (!aiChatHistory.length) { box.innerHTML = ''; return; }
@@ -2876,7 +2888,7 @@ function renderChatHistory() {
       return '<div class="ai-msg-user">' + esc(m.content) + '</div>';
     }
     return '<div class="ai-msg-ai"><div class="ai-msg-badge">✦ AI</div>'
-      + m.content.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n/g,'<br>')
+      + formatAnswer(m.content)
       + (m.results || '')  // built by resultListHtml, which escapes every value
       + '</div>';
   }).join('');
@@ -3099,7 +3111,7 @@ async function runAiCmd() {
     // If there's a draft, pre-fill the email body field
     if (text.includes('DRAFT:')) {
       var draftParts = text.split('DRAFT:');
-      var draftBody  = draftParts[1] ? draftParts[1].trim() : '';
+      var draftBody  = draftParts[1] ? draftParts[1].replace(/\*\*/g, '').trim() : '';
       var subjMatch  = draftBody.match(/^Subject:\s*(.+)$/im);
       if (subjMatch) {
         document.getElementById('aiEmailSubject').value = subjMatch[1].trim();

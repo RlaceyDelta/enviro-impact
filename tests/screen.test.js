@@ -21,3 +21,8 @@ test('small screens keep score, counts and every header button', () => {
   assert.doesNotMatch(html, /\.c-meta,\.c-score\{display:none/);
   assert.match(html, /\.hdr\{height:auto;flex-wrap:wrap/);
 });
+
+test('AI answers show bold text, not ** symbols, and no HTML from the answer', () => {
+  const { formatAnswer } = loadApp().ctx;
+  assert.equal(formatAnswer('**Kim** <img>\n## Summary'), '<strong>Kim</strong> &lt;img&gt;<br><strong>Summary</strong>');
+});
