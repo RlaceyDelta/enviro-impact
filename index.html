@@ -1402,28 +1402,40 @@ async function changedSince(historyId) {
 // ── CONVERSATION RECORDS ────────────────────────────────────────────
 // Stored 100 to a document (users/{uid}/threadpages), so a 5,000-conversation
 // mailbox costs about 50 database writes instead of 5,000.
-var recordStore = null;  // { pages: {n: {id: record}}, at: {id: n}, last: n, dirty: {n: true} }
+var PAGE_CHARS = 400000;  // a database document holds 1 MiB at most
+var recordStore = null;  // { pages: {n: {id: record}}, chars: {n}, at: {id: n}, last: n, dirty: {n: true} }
+var recordLoad = null;
 
-async function loadRecordStore() {
-  if (recordStore) return recordStore;
-  var store = { pages: {}, at: {}, last: 0, dirty: {} };
-  var snap = await window._firebase.getDocs(userCollection('threadpages'));
-  snap.forEach(function(d) {
-    var n = Number(d.id.slice(1));
-    store.pages[n] = JSON.parse(d.data().json);
-    Object.keys(store.pages[n]).forEach(function(id) { store.at[id] = n; });
-    store.last = Math.max(store.last, n);
-  });
-  recordStore = store;
-  return store;
+// Read once; a search and a sync asking together share the same copy.
+function loadRecordStore() {
+  if (recordStore) return Promise.resolve(recordStore);
+  if (recordLoad) return recordLoad;
+  var uid = currentUser.uid;
+  recordLoad = window._firebase.getDocs(userCollection('threadpages')).then(function(snap) {
+    var store = { pages: {}, chars: {}, at: {}, last: 0, dirty: {} };
+    snap.forEach(function(d) {
+      var n = Number(d.id.slice(1)), json = d.data().json;
+      store.pages[n] = JSON.parse(json);
+      store.chars[n] = json.length;
+      Object.keys(store.pages[n]).forEach(function(id) { store.at[id] = n; });
+      store.last = Math.max(store.last, n);
+    });
+    assertSignedInAs(uid);
+    recordStore = store;
+    return store;
+  }).finally(function() { recordLoad = null; });
+  return recordLoad;
 }
 
 function putRecord(id, record) {
-  var s = recordStore, n = s.at[id];
+  var s = recordStore, n = s.at[id], size = JSON.stringify(record).length + id.length + 4;
   if (n === undefined) {
     n = s.last;
-    if (!s.pages[n] || Object.keys(s.pages[n]).length >= PAGE_SIZE) { n = s.last + 1; s.last = n; s.pages[n] = {}; }
+    if (!s.pages[n] || Object.keys(s.pages[n]).length >= PAGE_SIZE || s.chars[n] + size > PAGE_CHARS) {
+      n = s.last + 1; s.last = n; s.pages[n] = {}; s.chars[n] = 0;
+    }
     s.at[id] = n;
+    s.chars[n] += size;
   }
   s.pages[n][id] = record;
   s.dirty[n] = true;
@@ -1589,12 +1601,33 @@ async function readThreads(uid, ids, messageIndex, myEmail, progress) {
 
 // ── PROGRESS ────────────────────────────────────────────────────────
 // users/{uid}/meta/sync: { status:'running'|'done', pageToken, done, total,
-//   startHistoryId, historyId, completedAt }
+//   startHistoryId, historyId, completedAt, clearing, stamp }
 var syncState = null;
 
 async function saveSyncState(changes) {
-  syncState = Object.assign({}, syncState, changes);
+  syncState = Object.assign({}, syncState, changes, { stamp: Date.now().toString(36) + Math.random().toString(36).slice(2, 8) });
   await window._firebase.setDoc(userDoc('meta', 'sync'), syncState);
+}
+
+// Another device or tab may have synced since this page loaded.
+async function refreshSyncState() {
+  var doc = await window._firebase.getDoc(userDoc('meta', 'sync'));
+  var stored = doc.exists() ? doc.data() : null;
+  if ((stored && stored.stamp) !== (syncState && syncState.stamp)) { syncState = stored; recordStore = null; }
+}
+
+// Starts a full sync over. "Not finished" is saved first, so a failure here can
+// never leave half-empty records looking like a finished sync.
+async function restartSync(historyId) {
+  syncState = { oldRemoved: !!(syncState && syncState.oldRemoved) };
+  await saveSyncState({ status: 'running', clearing: true, pageToken: '', done: 0, total: 0,
+                        startHistoryId: String(historyId) });
+  await finishClearing();
+}
+
+async function finishClearing() {
+  await clearRecords();
+  await saveSyncState({ clearing: false });
 }
 
 function count(n) { return Number(n || 0).toLocaleString('en-US'); }
@@ -1764,9 +1797,11 @@ async function startBackgroundSync(fullRescan) {
       clearGmailToken();
       throw new Error('Gmail is connected to a different account than the one signed in');
     }
+    await refreshSyncState();
     await loadRecordStore();
     assertSignedInAs(uid);
-    if (fullRescan) { await clearRecords(); syncState = null; }
+    if (fullRescan) await restartSync(profile.historyId);
+    else if (syncState && syncState.clearing) await finishClearing();
 
     var kws = keywords.slice();
     var hits = await keywordHits(kws);
@@ -1779,8 +1814,7 @@ async function startBackgroundSync(fullRescan) {
         await readThreads(uid, changes.ids, {}, myEmail);
         syncState.nextHistoryId = changes.historyId;
       } else {
-        await clearRecords();
-        syncState = null;
+        await restartSync(profile.historyId);
       }
     }
 
@@ -1801,8 +1835,7 @@ async function startBackgroundSync(fullRescan) {
         }
         // Paused so long that Gmail forgot the starting point: read again.
         if (attempt) throw new Error('Gmail history is not available. Try Full Rescan.');
-        await clearRecords();
-        syncState = null;
+        await restartSync(profile.historyId);
       }
     }
 

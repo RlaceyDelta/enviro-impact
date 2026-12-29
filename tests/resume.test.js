@@ -82,3 +82,29 @@ test('throttling is retried', async () => {
   await app.sync();
   assert.equal(state(app).status, 'done');
 });
+
+test('a Full Rescan that fails part way never loses contacts', async () => {
+  const app = await start(120);
+  await app.sync();
+  app.gmail.fail = u => u.pathname.endsWith('/threads') && u.searchParams.get('q') === '"kestrelbay"';
+  await app.sync(true);
+  assert.equal(state(app).status, 'running');
+  app.gmail.fail = null;
+  await app.sync();
+  assert.equal(state(app).status, 'done');
+  assert.equal(app.ctx.allContacts.length, 40);
+  assert.equal([...app.store.docs.keys()].filter(k => k.includes('/contacts/')).length, 40);
+});
+
+test('a page left open picks up a sync done elsewhere instead of overwriting it', async () => {
+  const first = await start(60);
+  await first.sync();
+  const second = loadApp({ threads: mailbox(60), store: first.store });
+  await second.load();
+  second.gmail.threads.push({ id: 'later', messages: [{ from: 'late@example.com', subject: 'hi' }] });
+  await second.sync();
+  first.gmail.threads = second.gmail.threads;
+  await first.sync();
+  assert.ok(first.contact('late@example.com'));
+  assert.equal(Object.keys(first.ctx.recordStore.at).length, 61);
+});
