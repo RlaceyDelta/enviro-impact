@@ -80,3 +80,12 @@ test('a stopped sync removes nothing', async () => {
   await app.sync();
   assert.equal(app.store.docs.has('users/u1/contacts/a'), true);
 });
+
+test('a quick update and a full rescan give the same figures for Promotions mail', async () => {
+  const app = await synced([{ from: ME, to: junk, subject: 'hello' }]);
+  app.gmail.threads.push({ id: 'late', messages: [from(junk, { labels: ['CATEGORY_PROMOTIONS'] })] });
+  await app.sync();
+  const quick = app.figures(junk);
+  await app.sync(true);
+  assert.deepEqual(app.figures(junk), quick);
+});

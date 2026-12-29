@@ -1521,6 +1521,10 @@ function buildThreadRecord(thread, myEmail) {
   (thread.messages || []).forEach(function(msg) {
     var labels = msg.labelIds || [];
     if (['DRAFT','CHAT','SPAM','TRASH'].some(function(l) { return labels.indexOf(l) >= 0; })) return;
+    // A full sync never lists the Promotions and Social tabs, so quick updates
+    // must not count them either, or the two would give different figures.
+    if (labels.indexOf('SENT') < 0
+        && (labels.indexOf('CATEGORY_PROMOTIONS') >= 0 || labels.indexOf('CATEGORY_SOCIAL') >= 0)) return;
     var from    = parseAddresses(getHdr(msg, 'From'));
     var subject = getHdr(msg, 'Subject') || '';
     if (subjects.indexOf(subject) < 0) subjects.push(subject);
